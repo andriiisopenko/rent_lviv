@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
@@ -44,6 +45,10 @@ PRICE_RE = re.compile(r"([\d\s\u00a0]+(?:[.,]\d{1,2})?)\s*(грн\.?|₴|\$|USD|
 class DeliveryError(Exception):
     """A Telegram delivery failure, separate from a listing source failure."""
 
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 @dataclass(frozen=True)
 class Listing:
@@ -54,6 +59,7 @@ class Listing:
     amount: float
     currency: str
     published: date
+    photo: Optional[str] = None
 
     @property
     def key(self):
@@ -68,6 +74,13 @@ def get(session, url, **kwargs):
     response = session.get(url, timeout=20, **kwargs)
     response.raise_for_status()
     return response
+
+
+def page_photo(soup, page_url):
+    image = soup.select_one('meta[property="og:image"]')
+    content = image.get("content") if image else None
+    url = urljoin(page_url, content) if content else ""
+    return url if url.startswith(("https://", "http://")) else None
 
 
 def parse_price(value):
@@ -129,7 +142,7 @@ def olx_detail(session, url, today):
         return None
     heading = soup.find("h1")
     name = heading.get_text(" ", strip=True) if heading else title.split(":", 1)[0]
-    return Listing("OLX", url, name, int(rooms.group(1)), *price, published)
+    return Listing("OLX", url, name, int(rooms.group(1)), *price, published, page_photo(soup, url))
 
 
 def olx(session, today, already_seen):
@@ -203,12 +216,10 @@ def dim_ria(session, today):
             yield Listing("DIM.RIA", url, title, rooms, *price, published)
 
 
-def send_text(session, token, chat_id, message):
+def telegram_post(session, token, method, payload):
     for attempt in range(3):
         try:
-            response = session.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                                    json={"chat_id": chat_id, "text": message, "disable_web_page_preview": True},
-                                    timeout=20)
+            response = session.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=20)
         except requests.RequestException:
             if attempt == 2:
                 raise DeliveryError("Telegram request failed after 3 attempts") from None
@@ -229,13 +240,32 @@ def send_text(session, token, chat_id, message):
         elif response.status_code >= 500 and attempt < 2:
             time.sleep(2 ** attempt)
             continue
-        raise DeliveryError(f"Telegram rejected the message (HTTP {response.status_code})")
+        raise DeliveryError(f"Telegram rejected the message (HTTP {response.status_code})", response.status_code)
+
+
+def send_text(session, token, chat_id, message):
+    telegram_post(session, token, "sendMessage",
+                  {"chat_id": chat_id, "text": message, "disable_web_page_preview": True})
 
 
 def send(session, token, chat_id, item, approximate_usd):
     message = (f"{item.source} · {item.rooms} кімн. · {item.amount:g} {item.currency} "
                f"(≈ {approximate_usd:.0f} USD)\n{item.title}\n"
                f"Дата на сайті: {item.published:%d.%m.%Y}\n{item.url}")
+    photo = item.photo
+    if not photo:
+        try:
+            photo = page_photo(BeautifulSoup(get(session, item.url).text, "html.parser"), item.url)
+        except requests.RequestException:
+            logging.warning("Could not fetch photo for %s", item.source)
+    if photo and len(message) <= 1024:
+        try:
+            telegram_post(session, token, "sendPhoto", {"chat_id": chat_id, "photo": photo, "caption": message})
+            return
+        except DeliveryError as exc:
+            if exc.status_code != 400:
+                raise
+            logging.warning("Telegram could not use the photo for %s; sending text", item.source)
     send_text(session, token, chat_id, message)
 
 
