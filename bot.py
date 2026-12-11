@@ -32,7 +32,10 @@ RIELTOR_URLS = (
     "https://rieltor.ua/lvov/flats-rent/1-room/",
     "https://rieltor.ua/lvov/flats-rent/2-rooms/",
 )
-DIM_RIA_URL = "https://dom.ria.com/uk/search"
+DIM_RIA_URLS = (
+    "https://dom.ria.com/uk/arenda-kvartir/lvov-1k/",
+    "https://dom.ria.com/uk/arenda-kvartir/lvov-2k/",
+)
 MONTHS = {
     "січня": 1, "лютого": 2, "березня": 3, "квітня": 4,
     "травня": 5, "червня": 6, "липня": 7, "серпня": 8,
@@ -190,21 +193,16 @@ def rieltor(session, today):
 
 
 def dim_ria(session, today):
-    for rooms in (1, 2):
-        # These parameters correspond to the public site's "newest" search.
-        params = {"excludeSold": 1, "category": 1, "realty_type": 2, "operation": 3,
-                  "state_id": 5, "price_cur": 1, "wo_dupl": 1,
-                  "sort": "created_at", "limit": 20, "city_ids": 5,
-                  "client": "searchV2", "type": "list",
-                  "ch": f"209_f_{rooms},209_t_{rooms},246_244"}
-        soup = BeautifulSoup(get(session, DIM_RIA_URL, params=params).text, "html.parser")
+    for rooms, base in enumerate(DIM_RIA_URLS, start=1):
+        soup = BeautifulSoup(get(session, base).text, "html.parser")
         cards = soup.select("section.realty-item")
         if not cards:
             raise ValueError("DIM.RIA listing cards were not found (layout or access changed)")
         for card in cards:
             anchor = card.select_one('.tit a[href*="/realty-"]')
             price_tag = card.select_one('[data-tm="realty-full-price"]')
-            if not anchor or not price_tag:
+            room_tag = card.select_one(".realty-char.first-char")
+            if not anchor or not price_tag or not room_tag or not re.search(rf"\b{rooms}\s+кімнат", room_tag.get_text(" ", strip=True)):
                 continue
             price = parse_price(price_tag.get_text(" ", strip=True))
             date_text = next((part for part in card.stripped_strings if part.lower().startswith(("опубліковано", "вчора", "сьогодні"))), "")
@@ -212,7 +210,7 @@ def dim_ria(session, today):
             if not (price and published):
                 continue
             title = anchor.get_text(" ", strip=True)
-            url = urljoin(DIM_RIA_URL, anchor["href"]).split("?", 1)[0]
+            url = urljoin(base, anchor["href"]).split("?", 1)[0]
             yield Listing("DIM.RIA", url, title, rooms, *price, published)
 
 
