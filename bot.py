@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import logging
 import os
 import re
@@ -21,6 +22,7 @@ from bs4 import BeautifulSoup
 TZ = ZoneInfo("Europe/Kyiv")
 SINCE = date(2026, 11, 1)
 MAX_USD = 800
+DISTRICTS = ("Галицький", "Залізничний", "Личаківський", "Сихівський", "Франківський", "Шевченківський")
 DB = Path(__file__).with_name("seen.sqlite3")
 LOCK = Path(__file__).with_name("seen.lock")
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; LvivRentWatcher/1.0)"}
@@ -63,6 +65,7 @@ class Listing:
     currency: str
     published: date
     photo: Optional[str] = None
+    district: Optional[str] = None
 
     @property
     def key(self):
@@ -84,6 +87,20 @@ def page_photo(soup, page_url):
     content = image.get("content") if image else None
     url = urljoin(page_url, content) if content else ""
     return url if url.startswith(("https://", "http://")) else None
+
+
+def detect_district(text):
+    matches = [name for name in DISTRICTS if re.search(rf"\b{name}\b", text, re.I)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def favorite_id(key):
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
+
+
+def favorite_markup(button_id, saved=False):
+    return {"inline_keyboard": [[{"text": "★ Збережено" if saved else "☆ В обране",
+                                  "callback_data": ("fav:remove:" if saved else "fav:add:") + button_id}]]}
 
 
 def parse_price(value):
@@ -145,7 +162,10 @@ def olx_detail(session, url, today):
         return None
     heading = soup.find("h1")
     name = heading.get_text(" ", strip=True) if heading else title.split(":", 1)[0]
-    return Listing("OLX", url, name, int(rooms.group(1)), *price, published, page_photo(soup, url))
+    location = re.search(r"Місцезнаходження\s+Львів,\s*([А-ЯІЇЄҐа-яіїєґ]+)", text, re.I)
+    district = detect_district(location.group(1)) if location else detect_district(text)
+    return Listing("OLX", url, name, int(rooms.group(1)), *price, published,
+                   page_photo(soup, url), district)
 
 
 def olx(session, today, already_seen):
@@ -189,7 +209,8 @@ def rieltor(session, today):
                 continue
             address = card.select_one(".catalog-card-address")
             title = address.get_text(" ", strip=True) if address else "Квартира у Львові"
-            yield Listing("RIELTOR.UA", anchor["href"].split("?", 1)[0], title, int(room.group(1)), *price, published)
+            yield Listing("RIELTOR.UA", anchor["href"].split("?", 1)[0], title,
+                          int(room.group(1)), *price, published, district=detect_district(" ".join(lines[:25])))
 
 
 def dim_ria(session, today):
@@ -211,7 +232,8 @@ def dim_ria(session, today):
                 continue
             title = anchor.get_text(" ", strip=True)
             url = urljoin(base, anchor["href"]).split("?", 1)[0]
-            yield Listing("DIM.RIA", url, title, rooms, *price, published)
+            areas = " ".join(link.get_text(" ", strip=True) for link in card.select('a[data-level="area"]'))
+            yield Listing("DIM.RIA", url, title, rooms, *price, published, district=detect_district(areas))
 
 
 def telegram_post(session, token, method, payload):
@@ -251,7 +273,8 @@ def send_text(session, token, chat_id, message, reply_markup=None):
 def send(session, token, chat_id, item, approximate_usd):
     message = (f"{item.source} · {item.rooms} кімн. · {item.amount:g} {item.currency} "
                f"(≈ {approximate_usd:.0f} USD)\n{item.title}\n"
-               f"Дата на сайті: {item.published:%d.%m.%Y}\n{item.url}")
+               f"{item.district or 'Район не вказано'} · {item.published:%d.%m.%Y}\n{item.url}")
+    markup = favorite_markup(favorite_id(item.key))
     photo = item.photo
     if not photo:
         try:
@@ -260,13 +283,14 @@ def send(session, token, chat_id, item, approximate_usd):
             logging.warning("Could not fetch photo for %s", item.source)
     if photo and len(message) <= 1024:
         try:
-            telegram_post(session, token, "sendPhoto", {"chat_id": chat_id, "photo": photo, "caption": message})
+            telegram_post(session, token, "sendPhoto", {"chat_id": chat_id, "photo": photo,
+                                                        "caption": message, "reply_markup": markup})
             return
         except DeliveryError as exc:
             if exc.status_code != 400:
                 raise
             logging.warning("Telegram could not use the photo for %s; sending text", item.source)
-    send_text(session, token, chat_id, message)
+    send_text(session, token, chat_id, message, markup)
 
 
 def run(dry_run=False, seed=False):
@@ -283,8 +307,24 @@ def init_db(db):
         key TEXT PRIMARY KEY, source TEXT NOT NULL, url TEXT NOT NULL,
         title TEXT NOT NULL, rooms INTEGER NOT NULL, amount REAL NOT NULL,
         currency TEXT NOT NULL)""")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(sent_details)")}
+    if "district" not in columns:
+        db.execute("ALTER TABLE sent_details ADD COLUMN district TEXT")
+    if "button_id" not in columns:
+        db.execute("ALTER TABLE sent_details ADD COLUMN button_id TEXT")
+    db.execute("CREATE TABLE IF NOT EXISTS favorites (key TEXT PRIMARY KEY)")
+    db.execute("""CREATE TABLE IF NOT EXISTS settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1), max_usd INTEGER NOT NULL,
+        rooms TEXT NOT NULL, districts TEXT NOT NULL)""")
+    db.execute("INSERT OR IGNORE INTO settings VALUES (1, ?, '1,2', '')", (MAX_USD,))
     db.execute("""CREATE TABLE IF NOT EXISTS scan_history (
         started_at TEXT NOT NULL, sent_count INTEGER NOT NULL, failures INTEGER NOT NULL)""")
+
+
+def read_settings(db):
+    max_usd, rooms, districts = db.execute(
+        "SELECT max_usd, rooms, districts FROM settings WHERE id = 1").fetchone()
+    return max_usd, {int(value) for value in rooms.split(",") if value}, set(filter(None, districts.split(",")))
 
 
 def scan(dry_run=False, seed=False):
@@ -298,6 +338,7 @@ def scan(dry_run=False, seed=False):
     rates = nbu_rates(session)
     with sqlite3.connect(DB) as db:
         init_db(db)
+        max_usd, selected_rooms, selected_districts = read_settings(db)
         seen = {row[0] for row in db.execute("SELECT key FROM sent")}
         found = 0
         sources = [("OLX", lambda: olx(session, today, seen)),
@@ -309,10 +350,10 @@ def scan(dry_run=False, seed=False):
                 count = 0
                 for item in fetch():
                     count += 1
-                    if item.key in seen or item.rooms not in (1, 2) or not SINCE <= item.published <= today:
+                    if item.key in seen or item.rooms not in selected_rooms or not SINCE <= item.published <= today:
                         continue
                     usd = usd_value(item, rates)
-                    if not 0 < usd <= MAX_USD:
+                    if not 0 < usd <= max_usd or (selected_districts and item.district not in selected_districts):
                         continue
                     if dry_run:
                         print(f"{item.source}: {item.amount:g} {item.currency} | {item.title} | {item.url}")
@@ -321,9 +362,11 @@ def scan(dry_run=False, seed=False):
                             send(session, token, chat_id, item, usd)
                         db.execute("INSERT INTO sent VALUES (?, ?)", (item.key, datetime.now(TZ).isoformat()))
                         if not seed:
-                            db.execute("INSERT INTO sent_details VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            db.execute("""INSERT INTO sent_details
+                                (key, source, url, title, rooms, amount, currency, district, button_id)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                                        (item.key, item.source, item.url, item.title,
-                                        item.rooms, item.amount, item.currency))
+                                        item.rooms, item.amount, item.currency, item.district, favorite_id(item.key)))
                         db.commit()
                     seen.add(item.key)
                     found += 1
