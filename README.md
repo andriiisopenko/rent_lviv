@@ -1,6 +1,6 @@
 # Lviv rent alerts
 
-Checks long-term one- and two-room apartment rentals in Lviv at **09:00, 12:00, 16:00 and 22:00 Europe/Kyiv**. Sends listings dated **November 1, 2026 or later** and priced at **no more than USD 800 per month** to a private Telegram chat. UAH/EUR prices are converted with the current NBU rate. Previously sent listing URLs are saved in `seen.sqlite3`.
+Checks long-term one- and two-room apartment rentals in Lviv at **09:00, 12:00, 16:00 and 22:00 Europe/Kyiv**, or immediately when the authorized chat sends `/check`. Sends listings dated **November 1, 2026 or later** and priced at **no more than USD 800 per month** to a private Telegram chat. UAH/EUR prices are converted with the current NBU rate. Previously sent listing URLs, source failure status, and the last processed Telegram update are saved in `seen.sqlite3` beside `bot.py`. Full listing details are not saved there.
 
 Sources: OLX, RIELTOR.UA and DIM.RIA public search pages. OLX has no public API for reading other people's listings. Public page layouts and access policies can change, so inspect the logs regularly. The displayed date on RIELTOR.UA may be the latest listing activity rather than its original creation date; OLX listing details and DIM.RIA cards expose a publication date. The code skips entries whose price, room count or date cannot be determined. A current listing page does not guarantee that the apartment remains available: confirm with the advertiser.
 
@@ -45,21 +45,25 @@ Run `--seed` once before enabling the timer if you only want alerts for listings
 
 On normal runs, the bot sends one Telegram alert when a source fails and one when it recovers. Repeated failures do not cause repeated alerts. Source errors and Telegram delivery errors appear in the service logs. A failed Telegram delivery stops the run so that unsent listings can be retried on the next run. Telegram rate limits are retried using `retry_after` when the wait is at most 60 seconds; temporary server and connection errors are retried up to three times. These alerts detect request or page parsing failures; they cannot guarantee that every search result was captured.
 
-Install the timer from the cloned repository directory:
+Install the timer and the command listener from the cloned repository directory:
 
 ```bash
 sed -e "s|REPLACE_WITH_EC2_USER|$USER|g" -e "s|REPLACE_WITH_ABSOLUTE_REPO_PATH|$PWD|g" rent-bot.service | sudo tee /etc/systemd/system/rent-bot.service >/dev/null
+sed -e "s|REPLACE_WITH_EC2_USER|$USER|g" -e "s|REPLACE_WITH_ABSOLUTE_REPO_PATH|$PWD|g" rent-bot-listener.service | sudo tee /etc/systemd/system/rent-bot-listener.service >/dev/null
 sudo cp rent-bot.timer /etc/systemd/system/rent-bot.timer
 sudo systemctl daemon-reload
 sudo systemctl enable --now rent-bot.timer
+sudo systemctl enable --now rent-bot-listener.service
 systemctl list-timers rent-bot.timer
+systemctl status rent-bot-listener.service
 ```
 
-`Persistent=true` can trigger a catch-up run when the timer starts after a missed scheduled time. For logs and manual execution:
+Send `/check` to your bot from the chat whose ID is in `.env`. It sends new listings followed by a count; if there are no new listings, it replies with zero. Other chats are ignored. The listener uses Telegram long polling: keep only one instance running for this bot token, and do not set a webhook for the same bot. Scheduled and manual scans share a file lock, so they cannot send the same listing concurrently. `Persistent=true` can trigger a catch-up run when the timer starts after a missed scheduled time. For logs and manual execution:
 
 ```bash
 sudo journalctl -u rent-bot.service -n 100 --no-pager
+sudo journalctl -u rent-bot-listener.service -n 100 --no-pager
 sudo systemctl start rent-bot.service
 ```
 
-Keep `.env`, `seen.sqlite3`, `.venv/` and logs out of the public repository. They are covered by `.gitignore`; never commit a token or API key. If a secret was committed before `.gitignore` was added, rotate it: ignoring the file does not remove it from Git history.
+Keep `.env`, `seen.sqlite3`, `seen.lock`, `.venv/` and logs out of the public repository. They are covered by `.gitignore`; never commit a token or API key. If a secret was committed before `.gitignore` was added, rotate it: ignoring the file does not remove it from Git history.

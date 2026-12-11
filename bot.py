@@ -1,6 +1,7 @@
 """Find Lviv long-term rentals and send unseen matches to Telegram."""
 
 import argparse
+import fcntl
 import logging
 import os
 import re
@@ -20,6 +21,7 @@ TZ = ZoneInfo("Europe/Kyiv")
 SINCE = date(2026, 11, 1)
 MAX_USD = 800
 DB = Path(__file__).with_name("seen.sqlite3")
+LOCK = Path(__file__).with_name("seen.lock")
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; LvivRentWatcher/1.0)"}
 OLX_URLS = (
     "https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/1-kmnata/lvov/",
@@ -238,6 +240,13 @@ def send(session, token, chat_id, item, approximate_usd):
 
 
 def run(dry_run=False, seed=False):
+    # The timer and the command listener may request a scan at the same time.
+    with LOCK.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return scan(dry_run, seed)
+
+
+def scan(dry_run=False, seed=False):
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not (dry_run or seed) and (not token or not chat_id):
         raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
@@ -297,6 +306,7 @@ def run(dry_run=False, seed=False):
         logging.info("%d matching listings %s", found, result)
         if failures == len(sources):
             raise RuntimeError("All listing sources failed; inspect the source errors above")
+        return found, failures
 
 
 if __name__ == "__main__":

@@ -1,0 +1,16 @@
+[Unit]
+Description=Lviv rental bot command listener
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=REPLACE_WITH_EC2_USER
+WorkingDirectory=REPLACE_WITH_ABSOLUTE_REPO_PATH
+EnvironmentFile=REPLACE_WITH_ABSOLUTE_REPO_PATH/.env
+ExecStart=REPLACE_WITH_ABSOLUTE_REPO_PATH/.venv/bin/python REPLACE_WITH_ABSOLUTE_REPO_PATH/listener.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
