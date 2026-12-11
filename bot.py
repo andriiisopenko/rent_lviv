@@ -241,9 +241,11 @@ def telegram_post(session, token, method, payload):
         raise DeliveryError(f"Telegram rejected the message (HTTP {response.status_code})", response.status_code)
 
 
-def send_text(session, token, chat_id, message):
-    telegram_post(session, token, "sendMessage",
-                  {"chat_id": chat_id, "text": message, "disable_web_page_preview": True})
+def send_text(session, token, chat_id, message, reply_markup=None):
+    payload = {"chat_id": chat_id, "text": message, "disable_web_page_preview": True}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    telegram_post(session, token, "sendMessage", payload)
 
 
 def send(session, token, chat_id, item, approximate_usd):
@@ -274,17 +276,28 @@ def run(dry_run=False, seed=False):
         return scan(dry_run, seed)
 
 
+def init_db(db):
+    db.execute("CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, sent_at TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS source_status (name TEXT PRIMARY KEY, failed INTEGER NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS sent_details (
+        key TEXT PRIMARY KEY, source TEXT NOT NULL, url TEXT NOT NULL,
+        title TEXT NOT NULL, rooms INTEGER NOT NULL, amount REAL NOT NULL,
+        currency TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS scan_history (
+        started_at TEXT NOT NULL, sent_count INTEGER NOT NULL, failures INTEGER NOT NULL)""")
+
+
 def scan(dry_run=False, seed=False):
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not (dry_run or seed) and (not token or not chat_id):
         raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
     today = datetime.now(TZ).date()
+    started_at = datetime.now(TZ).isoformat()
     session = requests.Session()
     session.headers.update(HEADERS)
     rates = nbu_rates(session)
     with sqlite3.connect(DB) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, sent_at TEXT NOT NULL)")
-        db.execute("CREATE TABLE IF NOT EXISTS source_status (name TEXT PRIMARY KEY, failed INTEGER NOT NULL)")
+        init_db(db)
         seen = {row[0] for row in db.execute("SELECT key FROM sent")}
         found = 0
         sources = [("OLX", lambda: olx(session, today, seen)),
@@ -307,6 +320,10 @@ def scan(dry_run=False, seed=False):
                         if not seed:
                             send(session, token, chat_id, item, usd)
                         db.execute("INSERT INTO sent VALUES (?, ?)", (item.key, datetime.now(TZ).isoformat()))
+                        if not seed:
+                            db.execute("INSERT INTO sent_details VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                       (item.key, item.source, item.url, item.title,
+                                        item.rooms, item.amount, item.currency))
                         db.commit()
                     seen.add(item.key)
                     found += 1
@@ -332,6 +349,9 @@ def scan(dry_run=False, seed=False):
                 db.commit()
         result = "found" if dry_run else "seeded" if seed else "sent"
         logging.info("%d matching listings %s", found, result)
+        if not (dry_run or seed):
+            db.execute("INSERT INTO scan_history VALUES (?, ?, ?)", (started_at, found, failures))
+            db.commit()
         if failures == len(sources):
             raise RuntimeError("All listing sources failed; inspect the source errors above")
         return found, failures
