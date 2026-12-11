@@ -32,15 +32,18 @@ for update in data['result']:
 PY
 ```
 
-Preview matches, then send them:
+Preview matches, then optionally mark the current matches as seen without sending them:
 
 ```bash
 set -a; . ./.env; set +a
 .venv/bin/python bot.py --dry-run
+.venv/bin/python bot.py --seed
 .venv/bin/python bot.py
 ```
 
-The first real run sends all matching listings found on the monitored result pages, including older ones from November 1. Subsequent runs send only unseen URLs. `--dry-run` does not mark any listing as sent. Keep `seen.sqlite3` on the EC2 instance across deployments.
+Run `--seed` once before enabling the timer if you only want alerts for listings found later. It saves currently matching listings to `seen.sqlite3` without sending them. Skip `--seed` if you want the first real run to send all matching listings on the monitored result pages, including those dated from November 1. `--dry-run` prints matches without changing the database. Keep `seen.sqlite3` on the EC2 instance across deployments; use `--seed` again after adding a new source if you want to skip that source's current listings.
+
+On normal runs, the bot sends one Telegram alert when a source fails and one when it recovers. Repeated failures do not cause repeated alerts. Source errors and Telegram delivery errors appear in the service logs. A failed Telegram delivery stops the run so that unsent listings can be retried on the next run. Telegram rate limits are retried using `retry_after` when the wait is at most 60 seconds; temporary server and connection errors are retried up to three times. These alerts detect request or page parsing failures; they cannot guarantee that every search result was captured.
 
 Install the timer from the cloned repository directory:
 

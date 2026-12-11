@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -36,6 +37,10 @@ MONTHS = {
 }
 MONTHS.update({name[:3]: number for name, number in MONTHS.items()})
 PRICE_RE = re.compile(r"([\d\s\u00a0]+(?:[.,]\d{1,2})?)\s*(грн\.?|₴|\$|USD|€|EUR)", re.I)
+
+
+class DeliveryError(Exception):
+    """A Telegram delivery failure, separate from a listing source failure."""
 
 
 @dataclass(frozen=True)
@@ -196,22 +201,45 @@ def dim_ria(session, today):
             yield Listing("DIM.RIA", url, title, rooms, *price, published)
 
 
+def send_text(session, token, chat_id, message):
+    for attempt in range(3):
+        try:
+            response = session.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                                    json={"chat_id": chat_id, "text": message, "disable_web_page_preview": True},
+                                    timeout=20)
+        except requests.RequestException:
+            if attempt == 2:
+                raise DeliveryError("Telegram request failed after 3 attempts") from None
+            time.sleep(2 ** attempt)
+            continue
+
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if response.status_code == 200 and data.get("ok"):
+            return
+        if response.status_code == 429 and attempt < 2:
+            delay = data.get("parameters", {}).get("retry_after")
+            if isinstance(delay, int) and 0 < delay <= 60:
+                time.sleep(delay)
+                continue
+        elif response.status_code >= 500 and attempt < 2:
+            time.sleep(2 ** attempt)
+            continue
+        raise DeliveryError(f"Telegram rejected the message (HTTP {response.status_code})")
+
+
 def send(session, token, chat_id, item, approximate_usd):
     message = (f"{item.source} · {item.rooms} кімн. · {item.amount:g} {item.currency} "
                f"(≈ {approximate_usd:.0f} USD)\n{item.title}\n"
                f"Дата на сайті: {item.published:%d.%m.%Y}\n{item.url}")
-    try:
-        response = session.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                                json={"chat_id": chat_id, "text": message, "disable_web_page_preview": True}, timeout=20)
-        if response.status_code != 200 or not response.json().get("ok"):
-            raise ValueError("Telegram rejected the message")
-    except requests.RequestException:
-        raise ValueError("Telegram request failed") from None
+    send_text(session, token, chat_id, message)
 
 
-def run(dry_run=False):
+def run(dry_run=False, seed=False):
     token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
-    if not dry_run and (not token or not chat_id):
+    if not (dry_run or seed) and (not token or not chat_id):
         raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
     today = datetime.now(TZ).date()
     session = requests.Session()
@@ -219,6 +247,7 @@ def run(dry_run=False):
     rates = nbu_rates(session)
     with sqlite3.connect(DB) as db:
         db.execute("CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, sent_at TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS source_status (name TEXT PRIMARY KEY, failed INTEGER NOT NULL)")
         seen = {row[0] for row in db.execute("SELECT key FROM sent")}
         found = 0
         sources = [("OLX", lambda: olx(session, today, seen)),
@@ -238,23 +267,43 @@ def run(dry_run=False):
                     if dry_run:
                         print(f"{item.source}: {item.amount:g} {item.currency} | {item.title} | {item.url}")
                     else:
-                        send(session, token, chat_id, item, usd)
+                        if not seed:
+                            send(session, token, chat_id, item, usd)
                         db.execute("INSERT INTO sent VALUES (?, ?)", (item.key, datetime.now(TZ).isoformat()))
                         db.commit()
                     seen.add(item.key)
                     found += 1
                 logging.info("%s: examined %d cards", name, count)
+            except DeliveryError:
+                raise
             except (requests.RequestException, ValueError) as exc:
                 failures += 1
                 logging.error("%s: %s", name, exc)
-        logging.info("%d matching listings %s", found, "found" if dry_run else "sent")
+                failed = True
+            else:
+                failed = False
+            if not (dry_run or seed):
+                previous = db.execute("SELECT failed FROM source_status WHERE name = ?", (name,)).fetchone()
+                if (previous is None and failed) or (previous is not None and bool(previous[0]) != failed):
+                    state = "unavailable" if failed else "recovered"
+                    try:
+                        send_text(session, token, chat_id, f"Rental source {name}: {state}. Check the service logs.")
+                    except DeliveryError as exc:
+                        logging.error("Could not report %s status: %s", name, exc)
+                        continue
+                db.execute("INSERT OR REPLACE INTO source_status VALUES (?, ?)", (name, int(failed)))
+                db.commit()
+        result = "found" if dry_run else "seeded" if seed else "sent"
+        logging.info("%d matching listings %s", found, result)
         if failures == len(sources):
             raise RuntimeError("All listing sources failed; inspect the source errors above")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true", help="Print matches without sending or marking them sent")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Print matches without sending or marking them sent")
+    mode.add_argument("--seed", action="store_true", help="Mark current matches as seen without sending them")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    run(args.dry_run)
+    run(args.dry_run, args.seed)
