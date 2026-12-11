@@ -1,0 +1,260 @@
+"""Find Lviv long-term rentals and send unseen matches to Telegram."""
+
+import argparse
+import logging
+import os
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
+
+import requests
+from bs4 import BeautifulSoup
+
+
+TZ = ZoneInfo("Europe/Kyiv")
+SINCE = date(2026, 11, 1)
+MAX_USD = 800
+DB = Path(__file__).with_name("seen.sqlite3")
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; LvivRentWatcher/1.0)"}
+OLX_URLS = (
+    "https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/1-kmnata/lvov/",
+    "https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/2-kmnati/lvov/",
+)
+RIELTOR_URLS = (
+    "https://rieltor.ua/lvov/flats-rent/1-room/",
+    "https://rieltor.ua/lvov/flats-rent/2-rooms/",
+)
+DIM_RIA_URL = "https://dom.ria.com/uk/search"
+MONTHS = {
+    "січня": 1, "лютого": 2, "березня": 3, "квітня": 4,
+    "травня": 5, "червня": 6, "липня": 7, "серпня": 8,
+    "вересня": 9, "жовтня": 10, "листопада": 11, "грудня": 12,
+}
+MONTHS.update({name[:3]: number for name, number in MONTHS.items()})
+PRICE_RE = re.compile(r"([\d\s\u00a0]+(?:[.,]\d{1,2})?)\s*(грн\.?|₴|\$|USD|€|EUR)", re.I)
+
+
+@dataclass(frozen=True)
+class Listing:
+    source: str
+    url: str
+    title: str
+    rooms: int
+    amount: float
+    currency: str
+    published: date
+
+    @property
+    def key(self):
+        if self.source == "DIM.RIA":
+            match = re.search(r"-(\d+)\.html$", self.url)
+            if match:
+                return "DIM.RIA:" + match.group(1)
+        return self.source + ":" + urlunsplit((*urlsplit(self.url)[:3], "", ""))
+
+
+def get(session, url, **kwargs):
+    response = session.get(url, timeout=20, **kwargs)
+    response.raise_for_status()
+    return response
+
+
+def parse_price(value):
+    match = PRICE_RE.search(value.replace("\u202f", " "))
+    if not match:
+        return None
+    number = float(match.group(1).replace(" ", "").replace("\u00a0", "").replace(",", "."))
+    symbol = match.group(2).lower()
+    currency = "USD" if symbol in ("$", "usd") else "EUR" if symbol in ("€", "eur") else "UAH"
+    return number, currency
+
+
+def parse_date(text, today):
+    lower = text.lower()
+    if "сьогодні" in lower:
+        return today
+    if "вчора" in lower:
+        return today - timedelta(days=1)
+    if re.search(r"\b\d+\s+годин[иу]?\s+тому", lower):
+        return today
+    days = re.search(r"\b(\d{1,2})\s+(?:день|дні|днів)\s+тому", lower)
+    if days:
+        return today - timedelta(days=int(days.group(1)))
+    iso = re.search(r"(20\d{2})-(\d{2})-(\d{2})", lower)
+    if iso:
+        return date(*map(int, iso.groups()))
+    local = re.search(r"(\d{1,2})\s+([а-яіїєґ]+)\.?(?:\s+(20\d{2}))?", lower)
+    if local and local.group(2) in MONTHS:
+        year = int(local.group(3)) if local.group(3) else today.year
+        result = date(year, MONTHS[local.group(2)], int(local.group(1)))
+        return result.replace(year=year - 1) if not local.group(3) and result > today else result
+    return None
+
+
+def nbu_rates(session):
+    data = get(session, "https://bank.gov.ua/NBUStatService/v1/statdirectory/exchangeNew", params={"json": ""}).json()
+    rates = {row["cc"]: float(row["rate"]) for row in data if row.get("cc") in ("USD", "EUR")}
+    if len(rates) != 2 or min(rates.values()) <= 0:
+        raise ValueError("NBU did not return USD and EUR rates")
+    return rates
+
+
+def usd_value(item, rates):
+    return item.amount if item.currency == "USD" else item.amount * rates[item.currency] / rates["USD"] if item.currency == "EUR" else item.amount / rates["USD"]
+
+
+def olx_detail(session, url, today):
+    soup = BeautifulSoup(get(session, url).text, "html.parser")
+    text = soup.get_text(" ", strip=True)
+    rooms = re.search(r"Кількість кімнат\s*:\s*([1-9])\s*кімнат", text, re.I)
+    posted = re.search(r"Опубліковано\s+(сьогодні|вчора|\d{1,2}\s+[а-яіїєґ]+\s+20\d{2})", text, re.I)
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    # The page title contains the original asking price, before OLX converts it to UAH.
+    price = parse_price(title.split(" - Довгострокова", 1)[0].rsplit(":", 1)[-1])
+    if not (rooms and posted and price):
+        return None
+    published = parse_date(posted.group(1), today)
+    if not published:
+        return None
+    heading = soup.find("h1")
+    name = heading.get_text(" ", strip=True) if heading else title.split(":", 1)[0]
+    return Listing("OLX", url, name, int(rooms.group(1)), *price, published)
+
+
+def olx(session, today, already_seen):
+    for base in OLX_URLS:
+        for page in (1, 2):
+            params = {"search[order]": "created_at:desc", "page": page}
+            soup = BeautifulSoup(get(session, base, params=params).text, "html.parser")
+            cards = soup.select('[data-cy="l-card"]')
+            if not cards:
+                raise ValueError("OLX listing cards were not found (layout or access changed)")
+            for card in cards:
+                anchor = card.select_one('[data-testid="card-title-link"]')
+                if not anchor or not anchor.get("href"):
+                    continue
+                url = urljoin(base, anchor["href"]).split("?", 1)[0]
+                key = "OLX:" + url
+                if key in already_seen:
+                    continue
+                # OLX search results show promotion/update times; verify on the detail page.
+                item = olx_detail(session, url, today)
+                if item:
+                    yield item
+
+
+def rieltor(session, today):
+    for base in RIELTOR_URLS:
+        soup = BeautifulSoup(get(session, base).text, "html.parser")
+        cards = soup.select(".catalog-card")
+        if not cards:
+            raise ValueError("RIELTOR listing cards were not found (layout or access changed)")
+        for card in cards:
+            anchor = card.select_one('a[href*="/flats-rent/view/"]')
+            if not anchor:
+                continue
+            lines = list(card.stripped_strings)
+            # The first price and the site's activity date belong to this card.
+            price = next((parse_price(line) for line in lines[:8] if parse_price(line)), None)
+            room = re.search(r"\b([12])\s*кімнат", " ".join(lines[:25]), re.I)
+            published = next((parse_date(line, today) for line in lines[:35] if re.search(r"сьогодні|вчора|дн[іів]+\s+тому|\d{1,2}\s+[а-яіїєґ]+\s+20\d{2}", line.lower())), None)
+            if not (price and room and published):
+                continue
+            address = card.select_one(".catalog-card-address")
+            title = address.get_text(" ", strip=True) if address else "Квартира у Львові"
+            yield Listing("RIELTOR.UA", anchor["href"].split("?", 1)[0], title, int(room.group(1)), *price, published)
+
+
+def dim_ria(session, today):
+    for rooms in (1, 2):
+        # These parameters correspond to the public site's "newest" search.
+        params = {"excludeSold": 1, "category": 1, "realty_type": 2, "operation": 3,
+                  "state_id": 5, "price_cur": 1, "wo_dupl": 1,
+                  "sort": "created_at", "limit": 20, "city_ids": 5,
+                  "client": "searchV2", "type": "list",
+                  "ch": f"209_f_{rooms},209_t_{rooms},246_244"}
+        soup = BeautifulSoup(get(session, DIM_RIA_URL, params=params).text, "html.parser")
+        cards = soup.select("section.realty-item")
+        if not cards:
+            raise ValueError("DIM.RIA listing cards were not found (layout or access changed)")
+        for card in cards:
+            anchor = card.select_one('.tit a[href*="/realty-"]')
+            price_tag = card.select_one('[data-tm="realty-full-price"]')
+            if not anchor or not price_tag:
+                continue
+            price = parse_price(price_tag.get_text(" ", strip=True))
+            date_text = next((part for part in card.stripped_strings if part.lower().startswith(("опубліковано", "вчора", "сьогодні"))), "")
+            published = parse_date(date_text, today)
+            if not (price and published):
+                continue
+            title = anchor.get_text(" ", strip=True)
+            url = urljoin(DIM_RIA_URL, anchor["href"]).split("?", 1)[0]
+            yield Listing("DIM.RIA", url, title, rooms, *price, published)
+
+
+def send(session, token, chat_id, item, approximate_usd):
+    message = (f"{item.source} · {item.rooms} кімн. · {item.amount:g} {item.currency} "
+               f"(≈ {approximate_usd:.0f} USD)\n{item.title}\n"
+               f"Дата на сайті: {item.published:%d.%m.%Y}\n{item.url}")
+    try:
+        response = session.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                                json={"chat_id": chat_id, "text": message, "disable_web_page_preview": True}, timeout=20)
+        if response.status_code != 200 or not response.json().get("ok"):
+            raise ValueError("Telegram rejected the message")
+    except requests.RequestException:
+        raise ValueError("Telegram request failed") from None
+
+
+def run(dry_run=False):
+    token, chat_id = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if not dry_run and (not token or not chat_id):
+        raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
+    today = datetime.now(TZ).date()
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    rates = nbu_rates(session)
+    with sqlite3.connect(DB) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, sent_at TEXT NOT NULL)")
+        seen = {row[0] for row in db.execute("SELECT key FROM sent")}
+        found = 0
+        sources = [("OLX", lambda: olx(session, today, seen)),
+                   ("RIELTOR.UA", lambda: rieltor(session, today)),
+                   ("DIM.RIA", lambda: dim_ria(session, today))]
+        failures = 0
+        for name, fetch in sources:
+            try:
+                count = 0
+                for item in fetch():
+                    count += 1
+                    if item.key in seen or item.rooms not in (1, 2) or not SINCE <= item.published <= today:
+                        continue
+                    usd = usd_value(item, rates)
+                    if not 0 < usd <= MAX_USD:
+                        continue
+                    if dry_run:
+                        print(f"{item.source}: {item.amount:g} {item.currency} | {item.title} | {item.url}")
+                    else:
+                        send(session, token, chat_id, item, usd)
+                        db.execute("INSERT INTO sent VALUES (?, ?)", (item.key, datetime.now(TZ).isoformat()))
+                        db.commit()
+                    seen.add(item.key)
+                    found += 1
+                logging.info("%s: examined %d cards", name, count)
+            except (requests.RequestException, ValueError) as exc:
+                failures += 1
+                logging.error("%s: %s", name, exc)
+        logging.info("%d matching listings %s", found, "found" if dry_run else "sent")
+        if failures == len(sources):
+            raise RuntimeError("All listing sources failed; inspect the source errors above")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="Print matches without sending or marking them sent")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    run(args.dry_run)

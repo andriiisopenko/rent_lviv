@@ -1,0 +1,11 @@
+[Unit]
+Description=Lviv rental alerts
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=REPLACE_WITH_EC2_USER
+WorkingDirectory=REPLACE_WITH_ABSOLUTE_REPO_PATH
+EnvironmentFile=REPLACE_WITH_ABSOLUTE_REPO_PATH/.env
+ExecStart=REPLACE_WITH_ABSOLUTE_REPO_PATH/.venv/bin/python REPLACE_WITH_ABSOLUTE_REPO_PATH/bot.py

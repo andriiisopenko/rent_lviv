@@ -1,0 +1,62 @@
+# Lviv rent alerts
+
+Checks long-term one- and two-room apartment rentals in Lviv at **09:00, 12:00, 16:00 and 22:00 Europe/Kyiv**. Sends listings dated **November 1, 2026 or later** and priced at **no more than USD 800 per month** to a private Telegram chat. UAH/EUR prices are converted with the current NBU rate. Previously sent listing URLs are saved in `seen.sqlite3`.
+
+Sources: OLX, RIELTOR.UA and DIM.RIA public search pages. OLX has no public API for reading other people's listings. Public page layouts and access policies can change, so inspect the logs regularly. The displayed date on RIELTOR.UA may be the latest listing activity rather than its original creation date; OLX listing details and DIM.RIA cards expose a publication date. The code skips entries whose price, room count or date cannot be determined. A current listing page does not guarantee that the apartment remains available: confirm with the advertiser.
+
+Only the first two search result pages per room count are checked on OLX, and the first page per room count on RIELTOR.UA and DIM.RIA. Results outside those pages are not covered. Duplicate URLs from the same site are never resent. Cross-posts on different sites may be sent separately.
+
+## EC2 setup (Amazon Linux 2023)
+
+```bash
+sudo dnf install -y python3 python3-pip git
+git clone https://github.com/andriiisopenko/rent_lviv.git
+cd rent_lviv
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`. Open your bot in Telegram and send it `/start`. To find your numeric chat ID without putting the token in your shell history:
+
+```bash
+.venv/bin/python - <<'PY'
+from pathlib import Path
+import requests
+token = next(line.split('=', 1)[1].strip() for line in Path('.env').read_text().splitlines() if line.startswith('TELEGRAM_BOT_TOKEN='))
+data = requests.get(f'https://api.telegram.org/bot{token}/getUpdates', timeout=20).json()
+for update in data['result']:
+    print(update['message']['chat']['id'])
+PY
+```
+
+Preview matches, then send them:
+
+```bash
+set -a; . ./.env; set +a
+.venv/bin/python bot.py --dry-run
+.venv/bin/python bot.py
+```
+
+The first real run sends all matching listings found on the monitored result pages, including older ones from November 1. Subsequent runs send only unseen URLs. `--dry-run` does not mark any listing as sent. Keep `seen.sqlite3` on the EC2 instance across deployments.
+
+Install the timer from the cloned repository directory:
+
+```bash
+sed -e "s|REPLACE_WITH_EC2_USER|$USER|g" -e "s|REPLACE_WITH_ABSOLUTE_REPO_PATH|$PWD|g" rent-bot.service | sudo tee /etc/systemd/system/rent-bot.service >/dev/null
+sudo cp rent-bot.timer /etc/systemd/system/rent-bot.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now rent-bot.timer
+systemctl list-timers rent-bot.timer
+```
+
+`Persistent=true` can trigger a catch-up run when the timer starts after a missed scheduled time. For logs and manual execution:
+
+```bash
+sudo journalctl -u rent-bot.service -n 100 --no-pager
+sudo systemctl start rent-bot.service
+```
+
+Keep `.env`, `seen.sqlite3`, `.venv/` and logs out of the public repository. They are covered by `.gitignore`; never commit a token or API key. If a secret was committed before `.gitignore` was added, rotate it: ignoring the file does not remove it from Git history.
