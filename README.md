@@ -2,9 +2,9 @@
 
 Checks long-term one- and two-room apartment rentals in Lviv at **09:00, 12:00, 16:00 and 22:00 Europe/Kyiv**, or immediately when the authorized chat sends `/check` or taps **Scan now**. Sends listings dated **November 1, 2026 or later** and priced at **no more than USD 800 per month by default** to a private Telegram chat. The maximum price, room count and districts can be changed in the bot. Each new listing is sent with its main photo and the listing link when the photo is available; otherwise it is sent as text. UAH/EUR prices are converted with the current NBU rate. Previously sent listing URLs, listing details, scan summaries, source failure status, filters, favorites, and the last processed Telegram update are saved in `seen.sqlite3` beside `bot.py`. Photo files are not saved there.
 
-Sources: OLX, RIELTOR.UA and DIM.RIA public search pages. OLX has no public API for reading other people's listings. Public page layouts and access policies can change, so inspect the logs regularly. The displayed date on RIELTOR.UA may be the latest listing activity rather than its original creation date; OLX listing details and DIM.RIA cards expose a publication date. The code skips entries whose price, room count or date cannot be determined. A current listing page does not guarantee that the apartment remains available: confirm with the advertiser.
+The bot reads public search pages from OLX, Findly and DIM.RIA. Findly publication dates come from the listing detail pages. The code skips entries whose price, room count or date cannot be determined. A current listing page does not guarantee that the apartment remains available: confirm with the advertiser.
 
-Only the first two search result pages per room count are checked on OLX, and the first page per room count on RIELTOR.UA and DIM.RIA. Results outside those pages are not covered. Duplicate URLs from the same site are never resent. Cross-posts on different sites may be sent separately.
+The bot checks the first two search result pages per room count on OLX and the first page per room count on Findly and DIM.RIA. Duplicate URLs from the same site are never resent. Findly aggregates listings from other sites, so the same apartment can appear in separate alerts.
 
 ## EC2 setup (Amazon Linux 2023)
 

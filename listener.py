@@ -174,7 +174,8 @@ def send_today(session, token, chat_id):
 def send_status(session, token, chat_id):
     with sqlite3.connect(bot.DB) as db:
         bot.init_db(db)
-        sources = db.execute("SELECT name, failed FROM source_status ORDER BY name").fetchall()
+        sources = db.execute(
+            "SELECT name, failed FROM source_status WHERE name != 'RIELTOR.UA' ORDER BY name").fetchall()
         last = db.execute("SELECT started_at FROM scan_history ORDER BY rowid DESC LIMIT 1").fetchone()
     lines = ["Стан джерел:"]
     lines += [f"{name}: {'помилка' if failed else 'працює'}" for name, failed in sources]

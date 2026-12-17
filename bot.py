@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import re
@@ -30,9 +31,9 @@ OLX_URLS = (
     "https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/1-kmnata/lvov/",
     "https://www.olx.ua/uk/nedvizhimost/kvartiry/dolgosrochnaya-arenda-kvartir/2-kmnati/lvov/",
 )
-RIELTOR_URLS = (
-    "https://rieltor.ua/lvov/flats-rent/1-room/",
-    "https://rieltor.ua/lvov/flats-rent/2-rooms/",
+FINDLY_URLS = (
+    "https://findly.com.ua/lviv/flats-rent/1-room",
+    "https://findly.com.ua/lviv/flats-rent/2-rooms",
 )
 DIM_RIA_URLS = (
     "https://dom.ria.com/uk/arenda-kvartir/lvov-1k/",
@@ -190,27 +191,65 @@ def olx(session, today, already_seen):
                     yield item
 
 
-def rieltor(session, today):
-    for base in RIELTOR_URLS:
+def findly_data(soup):
+    graph = {}
+    for script in soup.select('script[type="application/ld+json"]'):
+        data = json.loads(script.get_text())
+        if isinstance(data, dict):
+            graph.update((node.get("@type"), node) for node in data.get("@graph", ()))
+    return graph
+
+
+def findly_detail(session, url):
+    try:
+        response = get(session, url)
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (404, 410):
+            return None
+        raise
+
+    soup = BeautifulSoup(response.text, "html.parser")
+    graph = findly_data(soup)
+    listing = graph.get("RealEstateListing", {})
+    apartment = graph.get("Apartment", {})
+    offer = graph.get("Offer", {})
+    address = apartment.get("address", {})
+    if address.get("addressLocality") != "Львів" or offer.get("availability") != "https://schema.org/InStock":
+        return None
+    rooms = apartment.get("numberOfRooms")
+    currency = offer.get("priceCurrency")
+    if rooms not in (1, 2) or currency not in ("UAH", "USD", "EUR"):
+        return None
+    try:
+        amount = float(offer["price"])
+        published = datetime.fromisoformat(listing["datePosted"].replace("Z", "+00:00")).astimezone(TZ).date()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    district = next((prop.get("value") for prop in apartment.get("additionalProperty", ())
+                     if prop.get("propertyID") == "district"), None)
+    title = address.get("streetAddress") or listing.get("name") or "Квартира у Львові"
+    return Listing("Findly", url, title, rooms, amount, currency, published,
+                   page_photo(soup, url), detect_district(district or ""))
+
+
+def findly(session, already_seen):
+    checked = set(already_seen)
+    for base in FINDLY_URLS:
         soup = BeautifulSoup(get(session, base).text, "html.parser")
-        cards = soup.select(".catalog-card")
-        if not cards:
-            raise ValueError("RIELTOR listing cards were not found (layout or access changed)")
-        for card in cards:
-            anchor = card.select_one('a[href*="/flats-rent/view/"]')
-            if not anchor:
+        catalog = findly_data(soup).get("ItemList")
+        if catalog is None:
+            raise ValueError("Findly listing data was not found (layout or access changed)")
+        for entry in catalog.get("itemListElement", ()):
+            url = entry.get("item", {}).get("url", "")
+            if not re.fullmatch(r"https://findly\.com\.ua/properties/\d+", url):
                 continue
-            lines = list(card.stripped_strings)
-            # The first price and the site's activity date belong to this card.
-            price = next((parse_price(line) for line in lines[:8] if parse_price(line)), None)
-            room = re.search(r"\b([12])\s*кімнат", " ".join(lines[:25]), re.I)
-            published = next((parse_date(line, today) for line in lines[:35] if re.search(r"сьогодні|вчора|дн[іів]+\s+тому|\d{1,2}\s+[а-яіїєґ]+\s+20\d{2}", line.lower())), None)
-            if not (price and room and published):
+            key = "Findly:" + url
+            if key in checked:
                 continue
-            address = card.select_one(".catalog-card-address")
-            title = address.get_text(" ", strip=True) if address else "Квартира у Львові"
-            yield Listing("RIELTOR.UA", anchor["href"].split("?", 1)[0], title,
-                          int(room.group(1)), *price, published, district=detect_district(" ".join(lines[:25])))
+            checked.add(key)
+            item = findly_detail(session, url)
+            if item:
+                yield item
 
 
 def dim_ria(session, today):
@@ -342,7 +381,7 @@ def scan(dry_run=False, seed=False):
         seen = {row[0] for row in db.execute("SELECT key FROM sent")}
         found = 0
         sources = [("OLX", lambda: olx(session, today, seen)),
-                   ("RIELTOR.UA", lambda: rieltor(session, today)),
+                   ("Findly", lambda: findly(session, seen)),
                    ("DIM.RIA", lambda: dim_ria(session, today))]
         failures = 0
         for name, fetch in sources:
