@@ -11,13 +11,15 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image, ImageStat
 
 
 TZ = ZoneInfo("Europe/Kyiv")
@@ -46,6 +48,9 @@ MONTHS = {
 }
 MONTHS.update({name[:3]: number for name, number in MONTHS.items()})
 PRICE_RE = re.compile(r"([\d\s\u00a0]+(?:[.,]\d{1,2})?)\s*(грн\.?|₴|\$|USD|€|EUR)", re.I)
+OLX_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+FINDLY_ORIGINS = {"olx": "OLX", "dom_ria": "DIM.RIA"}
+MAX_PHOTO_BYTES = 8 * 1024 * 1024
 
 
 class DeliveryError(Exception):
@@ -67,6 +72,7 @@ class Listing:
     published: date
     photo: Optional[str] = None
     district: Optional[str] = None
+    origin: Optional[str] = None
 
     @property
     def key(self):
@@ -88,6 +94,68 @@ def page_photo(soup, page_url):
     content = image.get("content") if image else None
     url = urljoin(page_url, content) if content else ""
     return url if url.startswith(("https://", "http://")) else None
+
+
+def original_id(key):
+    source, _, value = key.partition(":")
+    if source == "OLX":
+        slug = re.search(r"-ID([0-9A-Za-z]+)\.html/?$", urlsplit(value).path)
+        if slug:
+            number = 0
+            for char in slug.group(1):
+                number = number * 62 + OLX_ID_ALPHABET.index(char)
+            return f"OLX:{number}"
+    if source == "DIM.RIA" and value.isdecimal():
+        return key
+    return None
+
+
+def findly_origin(soup):
+    for link in soup.select('a[href^="https://t.me/findly_official_bot?"]'):
+        start = parse_qs(urlsplit(link["href"]).query).get("start", [""])[0]
+        match = re.fullmatch(r"w-([a-z_]+)-(\d+)", start)
+        if match and match.group(1) in FINDLY_ORIGINS:
+            return f"{FINDLY_ORIGINS[match.group(1)]}:{match.group(2)}"
+    return None
+
+
+def listing_photo(session, item):
+    if item.photo:
+        return item.photo
+    try:
+        return page_photo(BeautifulSoup(get(session, item.url).text, "html.parser"), item.url)
+    except requests.RequestException:
+        logging.warning("Could not fetch photo for %s", item.source)
+        return None
+
+
+def photo_fingerprint(session, photo):
+    if not photo:
+        return None
+    data = bytearray()
+    try:
+        with session.get(photo, timeout=(4, 8), stream=True) as response:
+            response.raise_for_status()
+            for chunk in response.iter_content(chunk_size=65536):
+                data.extend(chunk)
+                if len(data) > MAX_PHOTO_BYTES:
+                    return None
+        with Image.open(BytesIO(data)) as image:
+            if min(image.size) < 32 or image.width * image.height > 20_000_000:
+                return None
+            small = image.convert("L").resize((9, 9), Image.Resampling.LANCZOS)
+        if ImageStat.Stat(small).stddev[0] < 12:
+            return None
+        pixels = list(small.getdata())
+        bits = 0
+        for row in range(8):
+            for col in range(8):
+                i = row * 9 + col
+                bits = (bits << 1) | (pixels[i] < pixels[i + 1])
+                bits = (bits << 1) | (pixels[i] < pixels[i + 9])
+        return bits
+    except (requests.RequestException, OSError, ValueError, Image.DecompressionBombError):
+        return None
 
 
 def detect_district(text):
@@ -229,7 +297,7 @@ def findly_detail(session, url):
                      if prop.get("propertyID") == "district"), None)
     title = address.get("streetAddress") or listing.get("name") or "Квартира у Львові"
     return Listing("Findly", url, title, rooms, amount, currency, published,
-                   page_photo(soup, url), detect_district(district or ""))
+                   page_photo(soup, url), detect_district(district or ""), findly_origin(soup))
 
 
 def findly(session, already_seen):
@@ -309,17 +377,11 @@ def send_text(session, token, chat_id, message, reply_markup=None):
     telegram_post(session, token, "sendMessage", payload)
 
 
-def send(session, token, chat_id, item, approximate_usd):
+def send(session, token, chat_id, item, approximate_usd, photo):
     message = (f"{item.source} · {item.rooms} кімн. · {item.amount:g} {item.currency} "
                f"(≈ {approximate_usd:.0f} USD)\n{item.title}\n"
                f"{item.district or 'Район не вказано'} · {item.published:%d.%m.%Y}\n{item.url}")
     markup = favorite_markup(favorite_id(item.key))
-    photo = item.photo
-    if not photo:
-        try:
-            photo = page_photo(BeautifulSoup(get(session, item.url).text, "html.parser"), item.url)
-        except requests.RequestException:
-            logging.warning("Could not fetch photo for %s", item.source)
     if photo and len(message) <= 1024:
         try:
             telegram_post(session, token, "sendPhoto", {"chat_id": chat_id, "photo": photo,
@@ -341,6 +403,8 @@ def run(dry_run=False, seed=False):
 
 def init_db(db):
     db.execute("CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, sent_at TEXT NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS listing_matches (
+        key TEXT PRIMARY KEY, origin TEXT, rooms INTEGER NOT NULL, district TEXT, photo_hash TEXT)""")
     db.execute("CREATE TABLE IF NOT EXISTS source_status (name TEXT PRIMARY KEY, failed INTEGER NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS sent_details (
         key TEXT PRIMARY KEY, source TEXT NOT NULL, url TEXT NOT NULL,
@@ -379,7 +443,17 @@ def scan(dry_run=False, seed=False):
         init_db(db)
         max_usd, selected_rooms, selected_districts = read_settings(db)
         seen = {row[0] for row in db.execute("SELECT key FROM sent")}
+        origins = {origin for key in seen if (origin := original_id(key))}
+        photos = {1: [], 2: []}
+        for key, origin, rooms, district, photo_hash in db.execute(
+                "SELECT key, origin, rooms, district, photo_hash FROM listing_matches"):
+            seen.add(key)
+            if origin:
+                origins.add(origin)
+            if photo_hash:
+                photos[rooms].append((district, int(photo_hash, 16)))
         found = 0
+        duplicates = 0
         sources = [("OLX", lambda: olx(session, today, seen)),
                    ("Findly", lambda: findly(session, seen)),
                    ("DIM.RIA", lambda: dim_ria(session, today))]
@@ -394,21 +468,43 @@ def scan(dry_run=False, seed=False):
                     usd = usd_value(item, rates)
                     if not 0 < usd <= max_usd or (selected_districts and item.district not in selected_districts):
                         continue
-                    if dry_run:
-                        print(f"{item.source}: {item.amount:g} {item.currency} | {item.title} | {item.url}")
+                    origin = item.origin or original_id(item.key)
+                    photo = listing_photo(session, item)
+                    photo_hash = photo_fingerprint(session, photo)
+                    same_photo = photo_hash is not None and any(
+                        (not district or not item.district or district == item.district)
+                        and bin(photo_hash ^ previous_hash).count("1") <= 4
+                        for district, previous_hash in photos[item.rooms])
+                    duplicate = origin in origins or same_photo
+                    if duplicate:
+                        duplicates += 1
                     else:
-                        if not seed:
-                            send(session, token, chat_id, item, usd)
-                        db.execute("INSERT INTO sent VALUES (?, ?)", (item.key, datetime.now(TZ).isoformat()))
-                        if not seed:
-                            db.execute("""INSERT INTO sent_details
-                                (key, source, url, title, rooms, amount, currency, district, button_id)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                                       (item.key, item.source, item.url, item.title,
-                                        item.rooms, item.amount, item.currency, item.district, favorite_id(item.key)))
+                        found += 1
+                        if dry_run:
+                            print(f"{item.source}: {item.amount:g} {item.currency} | {item.title} | {item.url}")
+                        else:
+                            if not seed:
+                                send(session, token, chat_id, item, usd, photo)
+                                db.execute("""INSERT INTO sent_details
+                                    (key, source, url, title, rooms, amount, currency, district, button_id)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                           (item.key, item.source, item.url, item.title,
+                                            item.rooms, item.amount, item.currency, item.district, favorite_id(item.key)))
+                            db.execute("INSERT INTO sent VALUES (?, ?)", (item.key, datetime.now(TZ).isoformat()))
+
+                    # Keep alternate IDs, but avoid chaining approximate photo matches.
+                    if same_photo:
+                        photo_hash = None
+                    if not dry_run:
+                        db.execute("INSERT INTO listing_matches VALUES (?, ?, ?, ?, ?)",
+                                   (item.key, origin, item.rooms, item.district,
+                                    f"{photo_hash:032x}" if photo_hash is not None else None))
                         db.commit()
                     seen.add(item.key)
-                    found += 1
+                    if origin:
+                        origins.add(origin)
+                    if photo_hash is not None:
+                        photos[item.rooms].append((item.district, photo_hash))
                 logging.info("%s: examined %d cards", name, count)
             except DeliveryError:
                 raise
@@ -430,6 +526,7 @@ def scan(dry_run=False, seed=False):
                 db.execute("INSERT OR REPLACE INTO source_status VALUES (?, ?)", (name, int(failed)))
                 db.commit()
         result = "found" if dry_run else "seeded" if seed else "sent"
+        logging.info("%d duplicate listings skipped", duplicates)
         logging.info("%d matching listings %s", found, result)
         if not (dry_run or seed):
             db.execute("INSERT INTO scan_history VALUES (?, ?, ?)", (started_at, found, failures))

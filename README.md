@@ -4,7 +4,7 @@ Checks long-term one- and two-room apartment rentals in Lviv at **09:00, 12:00, 
 
 The bot reads public search pages from OLX, Findly and DIM.RIA. Findly publication dates come from the listing detail pages. The code skips entries whose price, room count or date cannot be determined. A current listing page does not guarantee that the apartment remains available: confirm with the advertiser.
 
-The bot checks the first two search result pages per room count on OLX and the first page per room count on Findly and DIM.RIA. Duplicate URLs from the same site are never resent. Findly aggregates listings from other sites, so the same apartment can appear in separate alerts.
+The bot checks the first two search result pages per room count on OLX and the first page per room count on Findly and DIM.RIA. It skips previously seen URLs and matches Findly cards to original OLX and DIM.RIA listings using their listing IDs. It also compares available main photos across sites for listings with the same room count and compatible districts. Only fingerprints are stored in SQLite. Cross-posts with different IDs and photos can still appear in separate alerts. Fingerprints are collected as listings are processed after the update.
 
 ## EC2 setup (Amazon Linux 2023)
 
