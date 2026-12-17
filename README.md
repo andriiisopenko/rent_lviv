@@ -4,7 +4,7 @@ Checks long-term one- and two-room apartment rentals in Lviv at **09:00, 12:00, 
 
 The bot reads public search pages from OLX, Findly and DIM.RIA. Findly publication dates come from the listing detail pages. The code skips entries whose price, room count or date cannot be determined. A current listing page does not guarantee that the apartment remains available: confirm with the advertiser.
 
-The bot checks the first two search result pages per room count on OLX and the first page per room count on Findly and DIM.RIA. It skips previously seen URLs and matches Findly cards to original OLX and DIM.RIA listings using their listing IDs. Exact ID matches are skipped before requesting photos. Similar photos are only used when the district, room count, explicit street and building number, and asking price also match. Old bare photo hashes no longer suppress matches, but existing listing IDs are preserved. Cross-posts without strong matching evidence can still appear separately.
+The bot checks the first two search result pages per room count on OLX and the first page per room count on Findly and DIM.RIA. It skips previously seen URLs and matches Findly cards to original OLX and DIM.RIA listings using their listing IDs. Exact ID matches are skipped before requesting photos. Similar photos are only used when the district, room count, explicit street, building and apartment number, and asking price also match. Old bare photo hashes no longer suppress matches, but existing listing IDs are preserved. Cross-posts without strong matching evidence can still appear separately.
 
 ## Local verification
 

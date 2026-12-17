@@ -133,7 +133,7 @@ def original_id(key):
 
 
 def photo_group(item):
-    """Require an explicit building, district and matching ask before comparing photos."""
+    """Require an explicit apartment number, not just a shared building and photo."""
     if not item.district:
         return None
     candidate = item.address or item.title
@@ -142,7 +142,11 @@ def photo_group(item):
         if not street:
             return None
         candidate = street[1]
-    street = re.sub(r"^\s*(?:вул\.?|вулиця|просп\.?|проспект)\s+", "", candidate, flags=re.I)
+    unit_pattern = r"[, ]*\b(?:кв\.|квартира)\s*(?:№\s*)?([1-9]\d{0,4})([а-яіїєґ]?)\s*$"
+    unit = re.search(unit_pattern, candidate, flags=re.I)
+    if not unit:
+        return None
+    street = re.sub(r"^\s*(?:вул\.?|вулиця|просп\.?|проспект)\s+", "", candidate[:unit.start()], flags=re.I)
     match = re.fullmatch(
         r"([а-яіїєґ][а-яіїєґ .’'ʼ-]{2,60})[, ]+([1-9]\d{0,3})(?:[- ]?([а-яіїєґ]))?\s*", street, flags=re.I)
     if not match:
@@ -150,8 +154,7 @@ def photo_group(item):
     name, number, suffix = match.groups()
     name = re.sub(r"[ .’'ʼ-]", "", name.casefold())
     return json.dumps([item.district, item.rooms, name, number, (suffix or "").casefold(),
-                       item.currency, float(item.amount)], ensure_ascii=False)
-
+                       "".join(unit.groups()).casefold(), item.currency, float(item.amount)], ensure_ascii=False)
 
 def findly_origin(soup):
     for link in soup.select('a[href^="https://t.me/findly_official_bot?"]'):

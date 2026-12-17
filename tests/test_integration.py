@@ -28,10 +28,10 @@ class RentBotIntegrationTests(unittest.TestCase):
                            district="Галицький", **kwargs)
 
     def test_exact_origin_and_confirmed_photo_match_but_different_buildings_stay_separate(self):
-        olx = self.listing("OLX", "https://www.olx.ua/d/uk/example-IDz.html", "вул. Франка, 12")
+        olx = self.listing("OLX", "https://www.olx.ua/d/uk/example-IDz.html", "вул. Франка, 12, кв. 4")
         mirror = self.listing("Findly", "https://findly.com.ua/properties/1", "Oголошення", origin="OLX:35")
-        same = self.listing("DIM.RIA", "https://dom.ria.com/uk/realty-rent-20.html", "вулиця Франка, 12")
-        different = self.listing("DIM.RIA", "https://dom.ria.com/uk/realty-rent-21.html", "вулиця Франка, 14")
+        same = self.listing("DIM.RIA", "https://dom.ria.com/uk/realty-rent-20.html", "вулиця Франка, 12, кв. 4")
+        different = self.listing("DIM.RIA", "https://dom.ria.com/uk/realty-rent-21.html", "вулиця Франка, 14, кв. 4")
         unknown = self.listing("DIM.RIA", "https://dom.ria.com/uk/realty-rent-22.html", "Здається квартира")
         with (patch.object(bot, "nbu_rates", return_value={"USD": 40, "EUR": 45}),
               patch.object(bot, "olx", return_value=[olx]),
@@ -47,6 +47,17 @@ class RentBotIntegrationTests(unittest.TestCase):
             self.assertEqual(bot.run(), (0, 0))
         with closing(sqlite3.connect(self.db_path)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM sent_details").fetchone(), (3,))
+
+    def test_shared_building_photo_does_not_hide_apartments_without_matching_unit_number(self):
+        from dataclasses import replace
+
+        first = self.listing("DIM.RIA", "https://dom.ria.com/uk/realty-rent-20.html",
+                             "Другий поверх", address="вулиця Франка, 12")
+        second = replace(first, title="П’ятий поверх")
+        self.assertIsNone(bot.photo_group(first))
+        self.assertIsNone(bot.photo_group(second))
+        self.assertNotEqual(bot.photo_group(replace(first, address="вулиця Франка, 12, кв. 2")),
+                            bot.photo_group(replace(second, address="вулиця Франка, 12, кв. 5")))
 
     def test_today_counts_delivered_rows_even_without_scan_summary_and_reports_partial(self):
         now = datetime.now(bot.TZ).isoformat()
