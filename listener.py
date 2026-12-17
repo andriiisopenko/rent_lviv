@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime
 
 import requests
@@ -28,18 +29,20 @@ def filters_markup(max_usd, rooms, districts):
         rows.append([{"text": ("✅ " if name in districts else "▫️ ") + name,
                       "callback_data": f"filter:district:{index}"}
                      for index, name in list(enumerate(bot.DISTRICTS))[start:start + 2]])
-    rows.append([{"text": "Скинути фільтри", "callback_data": "filter:reset"}])
+    rows.append([{"text": "Мій пошук", "callback_data": "filter:preset"},
+                 {"text": "Скинути фільтри", "callback_data": "filter:reset"}])
     return {"inline_keyboard": rows}
 
 
 def filters_text(max_usd, rooms, districts):
     selected = ", ".join(name for name in bot.DISTRICTS if name in districts) if districts else "усі райони"
     return (f"Фільтри: до {max_usd} USD, кімнати {', '.join(map(str, sorted(rooms)))}, {selected}. "
-            "Натисни кнопку, щоб змінити; невідомий район не проходить вибраний фільтр.")
+            "Зміни зберігаються одразу. «Мій пошук» повертає 1–2 кімнати, до $800 і три твої райони. "
+            "Якщо вибрано райони, оголошення без району не проходять фільтр.")
 
 
 def send_filters(session, token, chat_id):
-    with sqlite3.connect(bot.DB) as db:
+    with closing(sqlite3.connect(bot.DB)) as db, db:
         bot.init_db(db)
         max_usd, rooms, districts = bot.read_settings(db)
     bot.send_text(session, token, chat_id, filters_text(max_usd, rooms, districts),
@@ -47,7 +50,7 @@ def send_filters(session, token, chat_id):
 
 
 def send_favorites(session, token, chat_id):
-    with sqlite3.connect(bot.DB) as db:
+    with closing(sqlite3.connect(bot.DB)) as db, db:
         bot.init_db(db)
         items = db.execute("""SELECT d.title, d.url, d.source, d.rooms, d.amount, d.currency, d.district, d.button_id
             FROM favorites f JOIN sent_details d ON d.key = f.key ORDER BY f.rowid DESC""").fetchall()
@@ -73,7 +76,7 @@ def handle_callback(session, token, chat_id, query):
     action = query.get("data", "")
     if action.startswith(("fav:add:", "fav:remove:")):
         _, operation, button_id = action.split(":", 2)
-        with sqlite3.connect(bot.DB) as db:
+        with closing(sqlite3.connect(bot.DB)) as db, db:
             bot.init_db(db)
             row = db.execute("SELECT key FROM sent_details WHERE button_id = ?", (button_id,)).fetchone()
             if not row:
@@ -96,7 +99,7 @@ def handle_callback(session, token, chat_id, query):
     if not action.startswith("filter:"):
         answer_callback(session, token, query["id"])
         return
-    with sqlite3.connect(bot.DB) as db:
+    with closing(sqlite3.connect(bot.DB)) as db, db:
         bot.init_db(db)
         max_usd, rooms, districts = bot.read_settings(db)
         if action == "filter:price":
@@ -108,6 +111,8 @@ def handle_callback(session, token, chat_id, query):
             return
         if action == "filter:reset":
             max_usd, rooms, districts = bot.MAX_USD, {1, 2}, set()
+        elif action == "filter:preset":
+            max_usd, rooms, districts = bot.MAX_USD, {1, 2}, set(bot.DEFAULT_DISTRICTS)
         elif action in ("filter:room:1", "filter:room:2"):
             room = int(action[-1])
             if room in rooms and len(rooms) == 1:
@@ -139,28 +144,28 @@ def handle_callback(session, token, chat_id, query):
 
 
 def send_today(session, token, chat_id):
-    today = datetime.now(bot.TZ).date().isoformat()
-    with sqlite3.connect(bot.DB) as db:
+    now = datetime.now(bot.TZ)
+    today = now.date().isoformat()
+    with closing(sqlite3.connect(bot.DB)) as db, db:
         bot.init_db(db)
-        runs, found, failures = db.execute(
-            "SELECT COUNT(*), COALESCE(SUM(sent_count), 0), COALESCE(SUM(failures), 0) "
+        runs, failures = db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(failures), 0) "
             "FROM scan_history WHERE substr(started_at, 1, 10) = ?", (today,)).fetchone()
         listings = db.execute(
-            "SELECT d.source, d.title, d.url, d.rooms, d.amount, d.currency "
+            "SELECT d.source, d.title, d.url, d.rooms, d.amount, d.currency, d.district, s.sent_at "
             "FROM sent s JOIN sent_details d ON d.key = s.key "
-            "WHERE substr(s.sent_at, 1, 10) = ? ORDER BY s.sent_at DESC", (today,)).fetchall()
-        older = db.execute(
-            "SELECT COUNT(*) FROM sent s LEFT JOIN sent_details d ON d.key = s.key "
-            "WHERE substr(s.sent_at, 1, 10) = ? AND d.key IS NULL", (today,)).fetchone()[0]
-    summary = (f"За сьогодні ({datetime.now(bot.TZ):%d.%m.%Y}): запусків {runs}, "
-               f"нових квартир {found}, помилок джерел {failures}.")
-    if older:
-        summary += f" Раніше збережених записів без деталей: {older}."
-    if not listings:
-        summary += " Нових оголошень із деталями поки немає."
+            "WHERE substr(s.sent_at, 1, 10) = ? ORDER BY s.sent_at DESC, s.rowid DESC", (today,)).fetchall()
+    summary = f"За сьогодні ({now:%d.%m.%Y}) надіслано: {len(listings)}. Завершених перевірок: {runs}."
+    if failures:
+        summary += " Щонайменше одна перевірка була неповною. Подивись «Стан джерел»."
+    elif not runs:
+        summary += " Сьогодні ще немає запису про завершену перевірку."
+    elif not listings:
+        summary += " Нових оголошень за твоїми фільтрами не надіслано."
     bot.send_text(session, token, chat_id, summary, KEYBOARD)
-    lines = [f"{i}. {source} · {rooms} кімн. · {amount:g} {currency}\n{title[:120]}\n{url}"
-             for i, (source, title, url, rooms, amount, currency) in enumerate(listings, 1)]
+    lines = [f"{i}. {source} · {rooms} кімн. · {amount:g} {currency} · {district or 'район не вказано'}\n"
+             f"{title[:120]} · надіслано {sent_at[11:16]}\n{url}"
+             for i, (source, title, url, rooms, amount, currency, district, sent_at) in enumerate(listings, 1)]
     batch = []
     for line in lines:
         if batch and (len(batch) == 10 or len("\n\n".join(batch)) + len(line) + 2 > 3500):
@@ -172,13 +177,14 @@ def send_today(session, token, chat_id):
 
 
 def send_status(session, token, chat_id):
-    with sqlite3.connect(bot.DB) as db:
+    with closing(sqlite3.connect(bot.DB)) as db, db:
         bot.init_db(db)
         sources = db.execute(
             "SELECT name, failed FROM source_status WHERE name != 'RIELTOR.UA' ORDER BY name").fetchall()
         last = db.execute("SELECT started_at FROM scan_history ORDER BY rowid DESC LIMIT 1").fetchone()
     lines = ["Стан джерел:"]
-    lines += [f"{name}: {'помилка' if failed else 'працює'}" for name, failed in sources]
+    labels = {bot.SOURCE_OK: "перевірено", bot.SOURCE_DOWN: "недоступне", bot.SOURCE_PARTIAL: "перевірено частково"}
+    lines += [f"{name}: {labels.get(state, 'невідомо')}" for name, state in sources]
     if not sources:
         lines.append("Сканування ще не виконувалося.")
     if last:
@@ -217,18 +223,20 @@ def handle_update(session, token, chat_id, update):
             logging.exception("Manual scan failed")
             bot.send_text(session, token, chat_id, "Перевірка не завершилася. Подивись журнал сервісу.")
         else:
-            message = f"Перевірку завершено. Нових квартир: {found}."
+            message = f"Надіслано нових оголошень: {found}."
             if failures:
-                message += f" Джерел із помилками: {failures}."
+                message += f" Не вдалося повністю перевірити джерел: {failures}. Подивись «Стан джерел»."
+            else:
+                message = "Перевірку завершено. " + message
             bot.send_text(session, token, chat_id, message)
     elif command == "/cancel":
-        with sqlite3.connect(bot.DB) as db:
+        with closing(sqlite3.connect(bot.DB)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS bot_state (name TEXT PRIMARY KEY, value INTEGER NOT NULL)")
             db.execute("DELETE FROM bot_state WHERE name = 'awaiting_price'")
             db.commit()
         bot.send_text(session, token, chat_id, "Введення ціни скасовано.", KEYBOARD)
     else:
-        with sqlite3.connect(bot.DB) as db:
+        with closing(sqlite3.connect(bot.DB)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS bot_state (name TEXT PRIMARY KEY, value INTEGER NOT NULL)")
             pending = db.execute("SELECT value FROM bot_state WHERE name = 'awaiting_price'").fetchone()
             if not pending:
@@ -248,7 +256,7 @@ def listen():
     if not token or not chat_id:
         raise ValueError("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
     session = requests.Session()
-    with sqlite3.connect(bot.DB) as db:
+    with closing(sqlite3.connect(bot.DB)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS bot_state (name TEXT PRIMARY KEY, value INTEGER NOT NULL)")
         row = db.execute("SELECT value FROM bot_state WHERE name = 'offset'").fetchone()
         offset = row[0] if row else 0

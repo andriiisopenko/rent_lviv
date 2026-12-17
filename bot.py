@@ -5,10 +5,12 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from io import BytesIO
@@ -26,6 +28,7 @@ TZ = ZoneInfo("Europe/Kyiv")
 SINCE = date(2026, 11, 1)
 MAX_USD = 800
 DISTRICTS = ("Галицький", "Залізничний", "Личаківський", "Сихівський", "Франківський", "Шевченківський")
+DEFAULT_DISTRICTS = ("Галицький", "Залізничний", "Франківський")
 DB = Path(__file__).with_name("seen.sqlite3")
 LOCK = Path(__file__).with_name("seen.lock")
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; LvivRentWatcher/1.0)"}
@@ -47,10 +50,20 @@ MONTHS = {
     "вересня": 9, "жовтня": 10, "листопада": 11, "грудня": 12,
 }
 MONTHS.update({name[:3]: number for name, number in MONTHS.items()})
-PRICE_RE = re.compile(r"([\d\s\u00a0]+(?:[.,]\d{1,2})?)\s*(грн\.?|₴|\$|USD|€|EUR)", re.I)
+PRICE_TOKEN = r"[+-]?\d+(?:[ .,\u00a0\u202f]+\d+)*"
+PRICE_CURRENCY = r"(?:грн\.?|₴|UAH|\$|USD|€|EUR)"
+PRICE_RE = re.compile(
+    rf"(?<!\w)(?P<outer_sign>[+-]?)(?P<prefix_currency>{PRICE_CURRENCY})\s*(?P<prefix_number>{PRICE_TOKEN})(?![.,]\d)"
+    rf"|(?<![\d.,])(?P<suffix_number>{PRICE_TOKEN})\s*(?P<suffix_currency>{PRICE_CURRENCY})(?!\w)",
+    re.I,
+)
 OLX_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 FINDLY_ORIGINS = {"olx": "OLX", "dom_ria": "DIM.RIA"}
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
+SOURCE_OK, SOURCE_DOWN, SOURCE_PARTIAL = 0, 1, 2
+NO_RESULTS_RE = re.compile(
+    r"^(?:(?:за вашим запитом )?(?:нічого|оголошень) не знайдено|немає (?:оголошень|результатів))[.!]?$", re.I,
+)
 
 
 class DeliveryError(Exception):
@@ -59,6 +72,14 @@ class DeliveryError(Exception):
     def __init__(self, message, status_code=None):
         super().__init__(message)
         self.status_code = status_code
+
+
+class SourceCoverageError(ValueError):
+    """A source omitted at least one catalog section or an entire set of new cards."""
+
+    def __init__(self, message, partial=False):
+        super().__init__(message)
+        self.partial = partial
 
 
 @dataclass(frozen=True)
@@ -73,6 +94,7 @@ class Listing:
     photo: Optional[str] = None
     district: Optional[str] = None
     origin: Optional[str] = None
+    address: Optional[str] = None
 
     @property
     def key(self):
@@ -108,6 +130,27 @@ def original_id(key):
     if source == "DIM.RIA" and value.isdecimal():
         return key
     return None
+
+
+def photo_group(item):
+    """Require an explicit building, district and matching ask before comparing photos."""
+    if not item.district:
+        return None
+    candidate = item.address or item.title
+    if not item.address:
+        street = re.search(r"\b(?:вул\.?|вулиця|просп\.?|проспект)\s+([^;|\n]+)", candidate, re.I)
+        if not street:
+            return None
+        candidate = street[1]
+    street = re.sub(r"^\s*(?:вул\.?|вулиця|просп\.?|проспект)\s+", "", candidate, flags=re.I)
+    match = re.fullmatch(
+        r"([а-яіїєґ][а-яіїєґ .’'ʼ-]{2,60})[, ]+([1-9]\d{0,3})(?:[- ]?([а-яіїєґ]))?\s*", street, flags=re.I)
+    if not match:
+        return None
+    name, number, suffix = match.groups()
+    name = re.sub(r"[ .’'ʼ-]", "", name.casefold())
+    return json.dumps([item.district, item.rooms, name, number, (suffix or "").casefold(),
+                       item.currency, float(item.amount)], ensure_ascii=False)
 
 
 def findly_origin(soup):
@@ -159,7 +202,8 @@ def photo_fingerprint(session, photo):
 
 
 def detect_district(text):
-    matches = [name for name in DISTRICTS if re.search(rf"\b{name}\b", text, re.I)]
+    matches = [name for name in DISTRICTS
+               if re.search(rf"\b{name[:-2]}(?:ий|ого|ому|ім|им)\b", text, re.I)]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -173,14 +217,24 @@ def favorite_markup(button_id, saved=False):
 
 
 def parse_price(value):
-    match = PRICE_RE.search(value.replace("\u202f", " "))
+    match = PRICE_RE.search(value)
     if not match:
         return None
-    number = float(match.group(1).replace(" ", "").replace("\u00a0", "").replace(",", "."))
-    symbol = match.group(2).lower()
+    number = match["prefix_number"] or match["suffix_number"]
+    if match["outer_sign"] == "-" or number.startswith("-"):
+        return None
+    number = number.lstrip("+")
+    number = re.sub(r"[ \u00a0\u202f]+", " ", number)
+    decimal = re.search(r"[.,](\d{1,2})$", number)
+    whole = number[:decimal.start()] if decimal else number
+    # Require complete groups of three, not the last fragment of a large amount.
+    if not (whole.isdecimal() or re.fullmatch(r"\d{1,3}([ .,])\d{3}(?:\1\d{3})*", whole)):
+        return None
+    digits = re.sub(r"[ .,]", "", whole)
+    amount = float(digits + ("." + decimal[1] if decimal else ""))
+    symbol = (match["prefix_currency"] or match["suffix_currency"]).lower()
     currency = "USD" if symbol in ("$", "usd") else "EUR" if symbol in ("€", "eur") else "UAH"
-    return number, currency
-
+    return amount, currency
 
 def parse_date(text, today):
     lower = text.lower()
@@ -195,12 +249,18 @@ def parse_date(text, today):
         return today - timedelta(days=int(days.group(1)))
     iso = re.search(r"(20\d{2})-(\d{2})-(\d{2})", lower)
     if iso:
-        return date(*map(int, iso.groups()))
+        try:
+            return date(*map(int, iso.groups()))
+        except ValueError:
+            return None
     local = re.search(r"(\d{1,2})\s+([а-яіїєґ]+)\.?(?:\s+(20\d{2}))?", lower)
     if local and local.group(2) in MONTHS:
         year = int(local.group(3)) if local.group(3) else today.year
-        result = date(year, MONTHS[local.group(2)], int(local.group(1)))
-        return result.replace(year=year - 1) if not local.group(3) and result > today else result
+        try:
+            result = date(year, MONTHS[local.group(2)], int(local.group(1)))
+            return result.replace(year=year - 1) if not local.group(3) and result > today else result
+        except ValueError:
+            return None
     return None
 
 
@@ -216,131 +276,237 @@ def usd_value(item, rates):
     return item.amount if item.currency == "USD" else item.amount * rates[item.currency] / rates["USD"] if item.currency == "EUR" else item.amount / rates["USD"]
 
 
+def detail_soup(session, url):
+    try:
+        return BeautifulSoup(get(session, url).text, "html.parser")
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (404, 410):
+            return None  # The listing was removed after the search page was generated.
+        raise
+
+
+def scan_catalogs(pages, read_page):
+    errors = []
+    available = False
+    for label, *args in pages:
+        try:
+            for item in read_page(*args):
+                available = True
+                yield item
+        except (requests.RequestException, SourceCoverageError) as exc:
+            available |= getattr(exc, "partial", False)
+            errors.append(f"{label}: {exc}")
+            response = getattr(exc, "response", None)
+            if response is not None and response.status_code in (401, 403, 429):
+                break  # Do not continue to request pages from a source that limits access.
+        else:
+            available = True
+    if errors:
+        raise SourceCoverageError("; ".join(errors), partial=available)
+
+
+def scan_details(source, urls, already_seen, checked, read_detail):
+    invalid = parsed = unknown_district = reviewed = 0
+    for url in urls:
+        if url in checked or f"{source}:{url}" in already_seen:
+            reviewed += 1
+            continue
+        try:
+            item = read_detail(url)
+        except SourceCoverageError:
+            invalid += 1
+            continue
+        checked.add(url)
+        reviewed += 1
+        if item is not None:
+            parsed += 1
+            unknown_district += item.district is None
+            yield item
+    logging.info("%s: %d links, %d parsed, %d unreadable, %d without district",
+                 source, len(urls), parsed, invalid, unknown_district)
+    if invalid:
+        raise SourceCoverageError(f"{invalid} of {len(urls)} listing details unreadable", partial=bool(reviewed))
+
+
+def empty_catalog(soup):
+    return any(NO_RESULTS_RE.fullmatch(text) for text in soup.stripped_strings)
+
+
 def olx_detail(session, url, today):
-    soup = BeautifulSoup(get(session, url).text, "html.parser")
+    soup = detail_soup(session, url)
+    if soup is None:
+        return None
     text = soup.get_text(" ", strip=True)
     rooms = re.search(r"Кількість кімнат\s*:\s*([1-9])\s*кімнат", text, re.I)
-    posted = re.search(r"Опубліковано\s+(сьогодні|вчора|\d{1,2}\s+[а-яіїєґ]+\s+20\d{2})", text, re.I)
+    posted = re.search(r"Опубліковано\s*:?\s+(сьогодні|вчора|\d{1,2}\s+[а-яіїєґ]+\.?(?:\s+20\d{2})?)", text, re.I)
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     # The page title contains the original asking price, before OLX converts it to UAH.
     price = parse_price(title.split(" - Довгострокова", 1)[0].rsplit(":", 1)[-1])
     if not (rooms and posted and price):
-        return None
+        raise SourceCoverageError("OLX listing has missing room, date or price data")
     published = parse_date(posted.group(1), today)
     if not published:
-        return None
+        raise SourceCoverageError("OLX listing has an unreadable publication date")
     heading = soup.find("h1")
     name = heading.get_text(" ", strip=True) if heading else title.split(":", 1)[0]
-    location = re.search(r"Місцезнаходження\s+Львів,\s*([А-ЯІЇЄҐа-яіїєґ]+)", text, re.I)
-    district = detect_district(location.group(1)) if location else detect_district(text)
+    location = re.search(r"Місцезнаходження\s*:?\s+Львів\s*,\s*([А-ЯІЇЄҐа-яіїєґ]+)", text, re.I)
+    # An ad's description can name districts other than the apartment's actual location.
+    district = detect_district(location.group(1)) if location else None
     return Listing("OLX", url, name, int(rooms.group(1)), *price, published,
                    page_photo(soup, url), district)
 
 
 def olx(session, today, already_seen):
-    for base in OLX_URLS:
-        for page in (1, 2):
-            params = {"search[order]": "created_at:desc", "page": page}
-            soup = BeautifulSoup(get(session, base, params=params).text, "html.parser")
-            cards = soup.select('[data-cy="l-card"]')
-            if not cards:
-                raise ValueError("OLX listing cards were not found (layout or access changed)")
-            for card in cards:
-                anchor = card.select_one('[data-testid="card-title-link"]')
-                if not anchor or not anchor.get("href"):
-                    continue
-                url = urljoin(base, anchor["href"]).split("?", 1)[0]
-                key = "OLX:" + url
-                if key in already_seen:
-                    continue
-                # OLX search results show promotion/update times; verify on the detail page.
-                item = olx_detail(session, url, today)
-                if item:
-                    yield item
+    checked = set()
+
+    def read_page(base, page):
+        params = {"search[order]": "created_at:desc", "page": page}
+        soup = BeautifulSoup(get(session, base, params=params).text, "html.parser")
+        cards = soup.select('[data-cy="l-card"] [data-testid="card-title-link"][href]')
+        urls = [urljoin(base, card["href"]).split("?", 1)[0] for card in cards]
+        urls = list(dict.fromkeys(url for url in urls if urlsplit(url).netloc in ("www.olx.ua", "olx.ua")))
+        if not urls and not empty_catalog(soup):
+            raise SourceCoverageError("listing links not found (layout or access changed)")
+        # Search results show promotion/update times; verify the date on the detail page.
+        yield from scan_details("OLX", urls, already_seen, checked, lambda url: olx_detail(session, url, today))
+
+    pages = [(f"{rooms} rooms, page {page}", base, page)
+             for rooms, base in enumerate(OLX_URLS, 1) for page in (1, 2)]
+    yield from scan_catalogs(pages, read_page)
 
 
 def findly_data(soup):
     graph = {}
     for script in soup.select('script[type="application/ld+json"]'):
-        data = json.loads(script.get_text())
-        if isinstance(data, dict):
-            graph.update((node.get("@type"), node) for node in data.get("@graph", ()))
+        try:
+            data = json.loads(script.get_text())
+        except (TypeError, ValueError):
+            continue  # An unrelated script must not hide a usable structured record.
+        nodes = data if isinstance(data, list) else [data]
+        for node in nodes[:]:
+            if isinstance(node, dict) and isinstance(node.get("@graph"), list):
+                nodes.extend(node["@graph"])
+        for node in nodes:
+            if isinstance(node, dict):
+                kind = node.get("@type")
+                for value in kind if isinstance(kind, list) else [kind]:
+                    if isinstance(value, str):
+                        graph[value] = node
     return graph
 
 
 def findly_detail(session, url):
-    try:
-        response = get(session, url)
-    except requests.HTTPError as exc:
-        if exc.response is not None and exc.response.status_code in (404, 410):
-            return None
-        raise
-
-    soup = BeautifulSoup(response.text, "html.parser")
+    soup = detail_soup(session, url)
+    if soup is None:
+        return None
     graph = findly_data(soup)
     listing = graph.get("RealEstateListing", {})
     apartment = graph.get("Apartment", {})
     offer = graph.get("Offer", {})
     address = apartment.get("address", {})
-    if address.get("addressLocality") != "Львів" or offer.get("availability") != "https://schema.org/InStock":
+    if not isinstance(address, dict) or not address.get("addressLocality") or not offer.get("availability"):
+        raise SourceCoverageError("Findly listing has missing locality or availability data")
+    if str(address["addressLocality"]).strip().casefold() not in ("львів", "м. львів"):
         return None
-    rooms = apartment.get("numberOfRooms")
+    availability = str(offer["availability"]).rsplit("/", 1)[-1]
+    if availability in ("OutOfStock", "SoldOut", "Discontinued"):
+        return None
+    if availability != "InStock":
+        raise SourceCoverageError("Findly listing has an unknown availability value")
+    rooms = str(apartment.get("numberOfRooms", ""))
+    if rooms.isdecimal() and rooms not in ("1", "2"):
+        return None
     currency = offer.get("priceCurrency")
-    if rooms not in (1, 2) or currency not in ("UAH", "USD", "EUR"):
-        return None
+    if rooms not in ("1", "2") or currency not in ("UAH", "USD", "EUR"):
+        raise SourceCoverageError("Findly listing has invalid room or currency data")
     try:
-        amount = float(offer["price"])
-        published = datetime.fromisoformat(listing["datePosted"].replace("Z", "+00:00")).astimezone(TZ).date()
+        amount = float(str(offer["price"]))
+        published = datetime.fromisoformat(listing["datePosted"].replace("Z", "+00:00"))
     except (KeyError, TypeError, ValueError, AttributeError):
-        return None
-    district = next((prop.get("value") for prop in apartment.get("additionalProperty", ())
-                     if prop.get("propertyID") == "district"), None)
+        raise SourceCoverageError("Findly listing has invalid price or date data") from None
+    if not math.isfinite(amount) or amount <= 0:
+        raise SourceCoverageError("Findly listing has invalid price data")
+    published = (published.astimezone(TZ) if published.tzinfo else published).date()
+    properties = apartment.get("additionalProperty")
+    properties = properties if isinstance(properties, list) else [properties]
+    district = " ".join(str(prop.get("value") or "") for prop in properties
+                        if isinstance(prop, dict) and prop.get("propertyID") == "district")
     title = address.get("streetAddress") or listing.get("name") or "Квартира у Львові"
-    return Listing("Findly", url, title, rooms, amount, currency, published,
-                   page_photo(soup, url), detect_district(district or ""), findly_origin(soup))
+    return Listing("Findly", url, str(title), int(rooms), amount, currency, published,
+                   page_photo(soup, url), detect_district(district), findly_origin(soup),
+                   address=address.get("streetAddress") if isinstance(address.get("streetAddress"), str) else None)
 
 
 def findly(session, already_seen):
-    checked = set(already_seen)
-    for base in FINDLY_URLS:
+    checked = set()
+
+    def read_page(base):
         soup = BeautifulSoup(get(session, base).text, "html.parser")
-        catalog = findly_data(soup).get("ItemList")
-        if catalog is None:
-            raise ValueError("Findly listing data was not found (layout or access changed)")
-        for entry in catalog.get("itemListElement", ()):
-            url = entry.get("item", {}).get("url", "")
-            if not re.fullmatch(r"https://findly\.com\.ua/properties/\d+", url):
-                continue
-            key = "Findly:" + url
-            if key in checked:
-                continue
-            checked.add(key)
-            item = findly_detail(session, url)
-            if item:
-                yield item
+        entries = findly_data(soup).get("ItemList", {}).get("itemListElement")
+        if not isinstance(entries, list):
+            if empty_catalog(soup):
+                return
+            raise SourceCoverageError("listing data not found (layout or access changed)")
+        urls = []
+        for entry in entries:
+            item = entry.get("item", {}) if isinstance(entry, dict) else None
+            href = (item.get("url") or item.get("@id")) if isinstance(item, dict) else item
+            if isinstance(href, str):
+                url = urljoin(base, href).split("?", 1)[0].rstrip("/")
+                if re.fullmatch(r"https://findly\.com\.ua/properties/\d+", url):
+                    urls.append(url)
+        if entries and not urls:
+            raise SourceCoverageError("catalog includes entries, but no listing links could be read")
+        yield from scan_details("Findly", list(dict.fromkeys(urls)), already_seen, checked,
+                                lambda url: findly_detail(session, url))
+
+    yield from scan_catalogs([(f"{rooms} rooms", base) for rooms, base in enumerate(FINDLY_URLS, 1)], read_page)
 
 
 def dim_ria(session, today):
-    for rooms, base in enumerate(DIM_RIA_URLS, start=1):
+    def read_page(rooms, base):
         soup = BeautifulSoup(get(session, base).text, "html.parser")
         cards = soup.select("section.realty-item")
-        if not cards:
-            raise ValueError("DIM.RIA listing cards were not found (layout or access changed)")
+        if not cards and not empty_catalog(soup):
+            raise SourceCoverageError("listing cards not found (layout or access changed)")
+        parsed = invalid = unknown_district = 0
         for card in cards:
             anchor = card.select_one('.tit a[href*="/realty-"]')
             price_tag = card.select_one('[data-tm="realty-full-price"]')
             room_tag = card.select_one(".realty-char.first-char")
-            if not anchor or not price_tag or not room_tag or not re.search(rf"\b{rooms}\s+кімнат", room_tag.get_text(" ", strip=True)):
+            room = re.search(r"\b([1-9])\s*кімн", room_tag.get_text(" ", strip=True), re.I) if room_tag else None
+            if room and int(room.group(1)) != rooms:
+                continue  # Promoted cards can be outside the requested room category.
+            if not (anchor and price_tag and room):
+                invalid += 1
                 continue
             price = parse_price(price_tag.get_text(" ", strip=True))
-            date_text = next((part for part in card.stripped_strings if part.lower().startswith(("опубліковано", "вчора", "сьогодні"))), "")
+            parts = list(card.stripped_strings)
+            date_text = ""
+            for index, part in enumerate(parts):
+                if part.lower().startswith(("опубліковано", "вчора", "сьогодні")):
+                    date_text = " ".join(parts[index:index + 2]) if part.lower().rstrip(":") == "опубліковано" else part
+                    break
             published = parse_date(date_text, today)
-            if not (price and published):
-                continue
             title = anchor.get_text(" ", strip=True)
             url = urljoin(base, anchor["href"]).split("?", 1)[0]
-            areas = " ".join(link.get_text(" ", strip=True) for link in card.select('a[data-level="area"]'))
-            yield Listing("DIM.RIA", url, title, rooms, *price, published, district=detect_district(areas))
+            if not (price and published and urlsplit(url).netloc == "dom.ria.com"):
+                invalid += 1
+                continue
+            areas = " ".join(link.get_text(" ", strip=True) for link in card.select('a[data-level="area"], a[data-level="district"]'))
+            district = detect_district(areas)
+            parsed += 1
+            unknown_district += district is None
+            yield Listing("DIM.RIA", url, title, rooms, *price, published, district=district)
+        logging.info("DIM.RIA (%d rooms): %d cards, %d parsed, %d unreadable, %d without district",
+                     rooms, len(cards), parsed, invalid, unknown_district)
+        if cards and not parsed:
+            raise SourceCoverageError(f"none of {len(cards)} cards was a readable {rooms}-room listing")
+        if invalid:
+            raise SourceCoverageError(f"{invalid} of {len(cards)} cards unreadable", partial=True)
+
+    pages = [(f"{rooms} rooms", rooms, base) for rooms, base in enumerate(DIM_RIA_URLS, 1)]
+    yield from scan_catalogs(pages, read_page)
 
 
 def telegram_post(session, token, method, payload):
@@ -405,6 +571,9 @@ def init_db(db):
     db.execute("CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, sent_at TEXT NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS listing_matches (
         key TEXT PRIMARY KEY, origin TEXT, rooms INTEGER NOT NULL, district TEXT, photo_hash TEXT)""")
+    match_columns = {row[1] for row in db.execute("PRAGMA table_info(listing_matches)")}
+    if "photo_group" not in match_columns:
+        db.execute("ALTER TABLE listing_matches ADD COLUMN photo_group TEXT")
     db.execute("CREATE TABLE IF NOT EXISTS source_status (name TEXT PRIMARY KEY, failed INTEGER NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS sent_details (
         key TEXT PRIMARY KEY, source TEXT NOT NULL, url TEXT NOT NULL,
@@ -419,7 +588,8 @@ def init_db(db):
     db.execute("""CREATE TABLE IF NOT EXISTS settings (
         id INTEGER PRIMARY KEY CHECK (id = 1), max_usd INTEGER NOT NULL,
         rooms TEXT NOT NULL, districts TEXT NOT NULL)""")
-    db.execute("INSERT OR IGNORE INTO settings VALUES (1, ?, '1,2', '')", (MAX_USD,))
+    db.execute("INSERT OR IGNORE INTO settings VALUES (1, ?, '1,2', ?)",
+               (MAX_USD, ",".join(DEFAULT_DISTRICTS)))
     db.execute("""CREATE TABLE IF NOT EXISTS scan_history (
         started_at TEXT NOT NULL, sent_count INTEGER NOT NULL, failures INTEGER NOT NULL)""")
 
@@ -428,6 +598,21 @@ def read_settings(db):
     max_usd, rooms, districts = db.execute(
         "SELECT max_usd, rooms, districts FROM settings WHERE id = 1").fetchone()
     return max_usd, {int(value) for value in rooms.split(",") if value}, set(filter(None, districts.split(",")))
+
+
+@contextmanager
+def scan_db(path, dry_run):
+    """A preview can read existing history, but cannot change the on-disk DB."""
+    if not dry_run:
+        with closing(sqlite3.connect(path)) as db, db:
+            yield db
+        return
+    with closing(sqlite3.connect(":memory:")) as db:
+        path = Path(path)
+        if path.is_file():
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as stored:
+                stored.backup(db)
+        yield db
 
 
 def scan(dry_run=False, seed=False):
@@ -439,25 +624,26 @@ def scan(dry_run=False, seed=False):
     session = requests.Session()
     session.headers.update(HEADERS)
     rates = nbu_rates(session)
-    with sqlite3.connect(DB) as db:
+    with scan_db(DB, dry_run) as db:
         init_db(db)
+        db.commit()  # Do not hold an initialization write lock while fetching listings.
         max_usd, selected_rooms, selected_districts = read_settings(db)
         seen = {row[0] for row in db.execute("SELECT key FROM sent")}
         origins = {origin for key in seen if (origin := original_id(key))}
-        photos = {1: [], 2: []}
-        for key, origin, rooms, district, photo_hash in db.execute(
-                "SELECT key, origin, rooms, district, photo_hash FROM listing_matches"):
+        photos = {}
+        for key, origin, group, photo_hash in db.execute(
+                "SELECT key, origin, photo_group, photo_hash FROM listing_matches"):
             seen.add(key)
             if origin:
                 origins.add(origin)
-            if photo_hash:
-                photos[rooms].append((district, int(photo_hash, 16)))
+            if group and photo_hash:
+                photos.setdefault(group, []).append(int(photo_hash, 16))
         found = 0
         duplicates = 0
         sources = [("OLX", lambda: olx(session, today, seen)),
                    ("Findly", lambda: findly(session, seen)),
                    ("DIM.RIA", lambda: dim_ria(session, today))]
-        failures = 0
+        failures = unavailable = 0
         for name, fetch in sources:
             try:
                 count = 0
@@ -469,13 +655,14 @@ def scan(dry_run=False, seed=False):
                     if not 0 < usd <= max_usd or (selected_districts and item.district not in selected_districts):
                         continue
                     origin = item.origin or original_id(item.key)
-                    photo = listing_photo(session, item)
-                    photo_hash = photo_fingerprint(session, photo)
+                    same_origin = bool(origin and origin in origins)
+                    group = photo_group(item) if not same_origin else None
+                    photo = listing_photo(session, item) if not same_origin else None
+                    photo_hash = photo_fingerprint(session, photo) if group else None
                     same_photo = photo_hash is not None and any(
-                        (not district or not item.district or district == item.district)
-                        and bin(photo_hash ^ previous_hash).count("1") <= 4
-                        for district, previous_hash in photos[item.rooms])
-                    duplicate = origin in origins or same_photo
+                        bin(photo_hash ^ previous_hash).count("1") <= 4
+                        for previous_hash in photos.get(group, ()))
+                    duplicate = same_origin or same_photo
                     if duplicate:
                         duplicates += 1
                     else:
@@ -496,34 +683,37 @@ def scan(dry_run=False, seed=False):
                     if same_photo:
                         photo_hash = None
                     if not dry_run:
-                        db.execute("INSERT INTO listing_matches VALUES (?, ?, ?, ?, ?)",
+                        db.execute("""INSERT INTO listing_matches
+                            (key, origin, rooms, district, photo_hash, photo_group) VALUES (?, ?, ?, ?, ?, ?)""",
                                    (item.key, origin, item.rooms, item.district,
-                                    f"{photo_hash:032x}" if photo_hash is not None else None))
+                                    f"{photo_hash:032x}" if photo_hash is not None else None, group))
                         db.commit()
                     seen.add(item.key)
                     if origin:
                         origins.add(origin)
                     if photo_hash is not None:
-                        photos[item.rooms].append((item.district, photo_hash))
+                        photos.setdefault(group, []).append(photo_hash)
                 logging.info("%s: examined %d cards", name, count)
             except DeliveryError:
                 raise
             except (requests.RequestException, ValueError) as exc:
                 failures += 1
-                logging.error("%s: %s", name, exc)
-                failed = True
+                partial = isinstance(exc, SourceCoverageError) and exc.partial
+                unavailable += not partial
+                status = SOURCE_PARTIAL if partial else SOURCE_DOWN
+                logging.error("%s (%s): %s", name, "partial" if partial else "unavailable", exc)
             else:
-                failed = False
+                status = SOURCE_OK
             if not (dry_run or seed):
                 previous = db.execute("SELECT failed FROM source_status WHERE name = ?", (name,)).fetchone()
-                if (previous is None and failed) or (previous is not None and bool(previous[0]) != failed):
-                    state = "unavailable" if failed else "recovered"
+                if (previous[0] if previous else SOURCE_OK) != status:
+                    state = {SOURCE_OK: "перевірку відновлено", SOURCE_DOWN: "джерело недоступне",
+                             SOURCE_PARTIAL: "частину оголошень не вдалося перевірити"}[status]
                     try:
-                        send_text(session, token, chat_id, f"Rental source {name}: {state}. Check the service logs.")
+                        send_text(session, token, chat_id, f"{name}: {state}. Деталі в журналі сервісу.")
                     except DeliveryError as exc:
                         logging.error("Could not report %s status: %s", name, exc)
-                        continue
-                db.execute("INSERT OR REPLACE INTO source_status VALUES (?, ?)", (name, int(failed)))
+                db.execute("INSERT OR REPLACE INTO source_status VALUES (?, ?)", (name, status))
                 db.commit()
         result = "found" if dry_run else "seeded" if seed else "sent"
         logging.info("%d duplicate listings skipped", duplicates)
@@ -531,7 +721,7 @@ def scan(dry_run=False, seed=False):
         if not (dry_run or seed):
             db.execute("INSERT INTO scan_history VALUES (?, ?, ?)", (started_at, found, failures))
             db.commit()
-        if failures == len(sources):
+        if unavailable == len(sources):
             raise RuntimeError("All listing sources failed; inspect the source errors above")
         return found, failures
 
